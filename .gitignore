@@ -221,3 +221,5 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+frankenjoy_memory.db
+frankenjoy_ledger.jsonl
