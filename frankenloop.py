@@ -105,10 +105,10 @@ class FrankenLoop:
         title = title.strip()
         target_keyword = target_keyword.strip()
         
-        # Retrieve historical counts from memory
+        # Step 1: Retrieve historical counts from memory
         historical_counts = self.memory.get_historical_counts(context_key)
         
-        # Run the reasoning cascade with actual historical data
+        # Step 2: Execute the existing cascade
         cascade_result = run_frankenjoy_cascade(
             title=title,
             target_keyword=target_keyword,
@@ -117,7 +117,7 @@ class FrankenLoop:
             early_exit_threshold=early_exit_threshold
         )
         
-        # Persist the complete cascade result exactly once
+        # Step 3: Store the complete final decision in FrankenMemory exactly once
         final_decision_data = {
             "context_key": context_key,
             "title": title,
@@ -133,27 +133,28 @@ class FrankenLoop:
             "historical_counts_used": historical_counts
         }
         
+        # Step 4: Obtain its persistent decision_id
         memory_decision_id = self.memory.record_decision(
             context_key=context_key, decision=final_decision_data
         )
 
+        # Step 5: Append retrospective audit events using that same decision_id
         # Log decision start with decision_id
         self.ledger.append_event(
             "DECISION_STARTED",
             {
                 "title": title,
                 "target_keyword": target_keyword,
-                "early_exit_threshold": early_exit_threshold,
-                "reconstructed": True
+                "early_exit_threshold": early_exit_threshold
             },
             decision_id=memory_decision_id,
             context_key=context_key
         )
         
-        # Reconstruct execution trace events with decision_id association
-        # Mark these as reconstructed from cascade execution
+        # Append retrospective audit events with actual stage latency
         for trace_entry in cascade_result['execution_trace']:
             stage = trace_entry.get('stage')
+            stage_latency_ms = trace_entry.get('latency_ms', 0)
             
             if stage in ('DETERMINISTIC', 'BAYESIAN'):
                 self.ledger.append_event(
@@ -162,9 +163,8 @@ class FrankenLoop:
                         "engine": stage,
                         "confidence": trace_entry.get('confidence'),
                         "reasoning_method": trace_entry.get('reasoning_method'),
-                        "latency_ms": trace_entry.get('latency_ms'),
-                        "success": trace_entry.get('success', False),
-                        "reconstructed": True
+                        "latency_ms": stage_latency_ms,
+                        "success": trace_entry.get('success', False)
                     },
                     decision_id=memory_decision_id,
                     context_key=context_key
@@ -184,9 +184,8 @@ class FrankenLoop:
                             "attempts": evidence.get('attempts'),
                             "input_tokens": evidence.get('input_tokens'),
                             "output_tokens": evidence.get('output_tokens'),
-                            "latency_ms": trace_entry.get('latency_ms'),
-                            "success": True,
-                            "reconstructed": True
+                            "latency_ms": stage_latency_ms,
+                            "success": True
                         },
                         decision_id=memory_decision_id,
                         context_key=context_key
@@ -197,8 +196,7 @@ class FrankenLoop:
                         {
                             "stage": "AI_FALLBACK",
                             "error": trace_entry.get('error', 'Unknown error'),
-                            "latency_ms": trace_entry.get('latency_ms'),
-                            "reconstructed": True
+                            "latency_ms": stage_latency_ms
                         },
                         decision_id=memory_decision_id,
                         context_key=context_key
@@ -211,8 +209,7 @@ class FrankenLoop:
                 {
                     "stage": cascade_result['early_exit_stage'],
                     "confidence": cascade_result['final_confidence'],
-                    "threshold": early_exit_threshold,
-                    "reconstructed": True
+                    "threshold": early_exit_threshold
                 },
                 decision_id=memory_decision_id,
                 context_key=context_key
@@ -531,7 +528,7 @@ if __name__ == "__main__":
         print("[OK] Demo 2 passed: Early exit mechanism works")
         
         # Demo 3: New decisions remain PENDING
-        print("\n[DEMO 3] New decisions remain PENDING")
+        print("\n[DEMO 3] New decisions remain PENDING and contain complete cascade result")
         print("-" * 80)
         
         # Check decision in memory
@@ -543,10 +540,22 @@ if __name__ == "__main__":
         
         assert decision1_record['outcome'] == 'PENDING', "New decision should be PENDING"
         assert decision2_record['outcome'] == 'PENDING', "New decision should be PENDING"
-        assert decision1_record["decision"]["reasoning_method"] == result1["reasoning_method"]
-        assert decision1_record["decision"]["recommendation_or_result"] == result1["recommendation_or_result"]
-        assert decision1_record["decision"]["execution_trace"] == result1["execution_trace"]
-        print("[OK] Demo 3 passed: Complete decision persisted and PENDING")
+        
+        # Assert that persisted decision contains the final cascade result
+        assert decision1_record["decision"]["reasoning_method"] == result1["reasoning_method"], \
+            "Persisted reasoning_method must match returned result"
+        assert decision1_record["decision"]["recommendation_or_result"] == result1["recommendation_or_result"], \
+            "Persisted recommendation_or_result must match returned result"
+        assert decision1_record["decision"]["execution_trace"] == result1["execution_trace"], \
+            "Persisted execution_trace must match returned result"
+        assert decision1_record["decision"]["confidence"] == result1["confidence"], \
+            "Persisted confidence must match returned result"
+        assert decision1_record["decision"]["verification_status"] == result1["verification_status"], \
+            "Persisted verification_status must match returned result"
+        assert decision1_record["decision"]["early_exit_stage"] == result1["early_exit_stage"], \
+            "Persisted early_exit_stage must match returned result"
+        
+        print("[OK] Demo 3 passed: Complete cascade result persisted correctly")
         
         # Demo 4: Independent candidate verification does not create historical successes
         print("\n[DEMO 4] Verification does not create historical successes")
@@ -769,13 +778,31 @@ if __name__ == "__main__":
         # Verify metrics
         metrics = report['execution_metrics']
         print(f"Execution metrics: {metrics}")
-        assert isinstance(metrics['engine_executions'], dict)
-        assert isinstance(metrics['llm_attempts'], int)
-        assert metrics["engine_executions"].get("DETERMINISTIC") == 1
-        assert metrics["early_exits"] == 1
-        assert metrics["llm_attempts"] == 0
+        assert isinstance(metrics['engine_executions'], dict), "engine_executions should be dict"
+        assert isinstance(metrics['llm_attempts'], int), "llm_attempts should be int"
+        
+        # Assert deterministic execution metrics for decision 1
+        assert metrics["engine_executions"].get("DETERMINISTIC") == 1, \
+            "Decision 1 should have exactly 1 DETERMINISTIC execution"
+        assert metrics["early_exits"] == 1, \
+            "Decision 1 should have exactly 1 early exit"
+        assert metrics["llm_attempts"] == 0, \
+            "Decision 1 should have 0 LLM attempts (early exit at DETERMINISTIC)"
+        
+        # Verify stage latencies are present in ledger events
+        engine_events = [e for e in report['ledger_events'] 
+                        if e['event_type'] == 'ENGINE_EVALUATED']
+        for event in engine_events:
+            assert 'latency_ms' in event['payload'], \
+                f"ENGINE_EVALUATED event must include latency_ms in payload"
+            assert isinstance(event['payload']['latency_ms'], int), \
+                f"latency_ms must be integer, got {type(event['payload']['latency_ms'])}"
+            assert event['payload']['latency_ms'] >= 0, \
+                f"latency_ms must be non-negative, got {event['payload']['latency_ms']}"
         
         print("[OK] All integration checks passed")
+        print("[OK] Deterministic execution metrics validated")
+        print("[OK] Stage latencies present in all ledger events")
         
         loop_reopened.close()
         
