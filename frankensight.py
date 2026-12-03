@@ -40,6 +40,18 @@ Additional limitations identified by Joy (documented for future work):
     by impressions/sessions for accuracy).
   - Temporal comparison analysis not yet implemented.
 
+Revision notes (Kiro AI Assistant, scope approved by Joy Bouquets):
+  - Low CTR findings report an approximate Wilson assessment
+    (SUPPORTED_BELOW_THRESHOLD / INCONCLUSIVE / INSUFFICIENT_SAMPLE). Limits:
+    impressions are not independent trials, expected CTR depends on position,
+    thresholds are heuristics, and multiple comparisons are not corrected.
+  - Results include an additive 'abstentions' list explaining why findings or
+    stronger claims were not produced.
+  - GA4 key events are not treated as verified conversions; key event count,
+    events per session and session key event rate are kept separate.
+  - Hybrid findings declare an attribution scope (Google organic, Organic
+    Search channel, or all traffic as a cross-source observation).
+
 Architecture and quality assurance decisions by Joy Bouquets.
 ---------------------------------------------------------------------------
 """
@@ -103,6 +115,10 @@ GA4_COLUMN_MAPPINGS = {
     'new users': 'new_users',
     'session default channel group': 'channel',
     'default channel group': 'channel',
+    'session source / medium': 'source_medium',
+    'source / medium': 'source_medium',
+    'session source': 'source',
+    'session medium': 'medium',
     
     # Spanish
     'página de destino': 'landing_page',
@@ -117,7 +133,26 @@ GA4_COLUMN_MAPPINGS = {
     'usuarios nuevos': 'new_users',
     'grupo de canales predeterminado de sesión': 'channel',
     'grupo de canales predeterminado': 'channel',
+    'fuente / medio de la sesión': 'source_medium',
+    'fuente / medio': 'source_medium',
+    'fuente de la sesión': 'source',
+    'medio de la sesión': 'medium',
 }
+
+# Tracking-only query parameters that never identify a distinct resource.
+# All other query parameters are preserved during URL normalization.
+TRACKING_QUERY_PARAMS = {'gclid', 'fbclid', 'msclkid', 'dclid', 'gbraid', 'wbraid'}
+
+# Known limitations of the approximate Wilson CTR assessment
+STATISTICAL_LIMITATIONS = (
+    'IMPRESSIONS_NOT_INDEPENDENT',       # repeat users/sessions violate binomial independence
+    'CTR_DEPENDS_ON_POSITION',           # expected CTR varies by position and SERP layout
+    'HEURISTIC_THRESHOLD',               # threshold is configurable, not a universal standard
+    'MULTIPLE_COMPARISONS_UNCORRECTED',  # many queries tested; some false positives expected
+)
+
+# Channel labels for GA4 Organic Search (includes all search engines, not only Google)
+ORGANIC_SEARCH_CHANNELS = {'organic search', 'busqueda organica'}
 
 # Default analysis configuration
 DEFAULT_CONFIG = {
@@ -159,7 +194,19 @@ class FrankenSight:
         # Bilingual text templates
         self.text = {
             'en': {
-                'low_ctr_explanation': "Query '{query}' receives {impressions} impressions but has a CTR of only {ctr:.2f}%, significantly below the {threshold:.0f}% threshold.",
+                'low_ctr_explanation': "Query '{query}' receives {impressions} impressions with an observed CTR of {ctr:.2f}%, below the {threshold:.0f}% heuristic threshold.",
+                'ctr_status_supported': " The approximate {level:.0f}% Wilson interval [{low:.2f}%, {high:.2f}%] lies entirely below the threshold, so the shortfall is statistically supported under this approximation.",
+                'ctr_status_inconclusive': " The approximate {level:.0f}% Wilson interval [{low:.2f}%, {high:.2f}%] overlaps the {threshold:.0f}% threshold; the evidence is inconclusive and no statistically supported claim is made.",
+                'ctr_inconclusive_warning': "Inconclusive: confidence interval overlaps the threshold",
+                'zero_key_events_explanation': "Landing page '{page}' received {sessions} sessions{scope} and recorded 0 key events. This is an investigation signal (for example, key event configuration, tracking, or page purpose), not a verified conversion diagnosis.",
+                'low_session_key_event_rate_explanation': "Landing page '{page}' received {sessions} sessions with a session key event rate of {rate:.2f}% (share of sessions with at least one key event), below the {threshold:.2f}% heuristic threshold. Key events are configured GA4 events and are not necessarily verified conversions.",
+                'scope_google_organic': "Google organic sessions (source / medium = google / organic)",
+                'scope_organic_channel': "Organic Search channel sessions (includes other search engines, not only Google)",
+                'scope_all_traffic': "sessions from all GA4 traffic sources",
+                'cross_source_note': "Cross-source observation: GA4 metrics cover all traffic sources and are not attributed to Google organic visitors.",
+                'organic_channel_note': "The Organic Search channel includes other search engines; metrics are not exclusive to Google.",
+                'hybrid_engagement_gap_explanation': "Page '{page}' has {impressions} GSC impressions; {scope_label} show an engagement rate of {rate:.1f}%. This is a co-occurrence, not a demonstrated cause.",
+                'hybrid_key_event_gap_explanation': "Page '{page}' shows {rate:.1f}% engagement but a session key event rate of {ker:.2f}% for {scope_label}. Key events are not necessarily verified conversions.",
                 'low_ctr_explanation_poor_ranking': "Query '{query}' receives {impressions} impressions with CTR {ctr:.2f}% at average position {position:.1f}. Low visibility from poor ranking likely contributes to low CTR.",
                 'low_ctr_explanation_insufficient_data': "Query '{query}' has CTR {ctr:.2f}% with only {impressions} impressions. Insufficient sample size for statistical confidence.",
                 'ranking_opportunity_page_one': "Query '{query}' ranks at average position {position:.1f} with {impressions} impressions. Typically on page 1; small improvements in content or CTR could yield gains.",
@@ -188,7 +235,19 @@ class FrankenSight:
                 'ranking_opportunity_rule': "Position between {min_pos} and {max_pos} with impressions >= {min_impressions}",
             },
             'es': {
-                'low_ctr_explanation': "La consulta '{query}' recibe {impressions} impresiones pero tiene un CTR de solo {ctr:.2f}%, significativamente por debajo del umbral del {threshold:.0f}%.",
+                'low_ctr_explanation': "La consulta '{query}' recibe {impressions} impresiones con un CTR observado de {ctr:.2f}%, por debajo del umbral heurístico del {threshold:.0f}%.",
+                'ctr_status_supported': " El intervalo de Wilson aproximado al {level:.0f}% [{low:.2f}%, {high:.2f}%] queda completamente por debajo del umbral, por lo que la diferencia tiene respaldo estadístico bajo esta aproximación.",
+                'ctr_status_inconclusive': " El intervalo de Wilson aproximado al {level:.0f}% [{low:.2f}%, {high:.2f}%] se solapa con el umbral del {threshold:.0f}%; la evidencia no es concluyente y no se afirma una diferencia estadísticamente respaldada.",
+                'ctr_inconclusive_warning': "No concluyente: el intervalo de confianza se solapa con el umbral",
+                'zero_key_events_explanation': "La página de destino '{page}' recibió {sessions} sesiones{scope} y registró 0 eventos clave. Es una señal para investigar (por ejemplo, configuración de eventos clave, medición o propósito de la página), no un diagnóstico verificado de conversiones.",
+                'low_session_key_event_rate_explanation': "La página de destino '{page}' recibió {sessions} sesiones con una tasa de eventos clave de sesión del {rate:.2f}% (proporción de sesiones con al menos un evento clave), por debajo del umbral heurístico del {threshold:.2f}%. Los eventos clave son eventos configurados en GA4 y no son necesariamente conversiones verificadas.",
+                'scope_google_organic': "las sesiones orgánicas de Google (fuente / medio = google / organic)",
+                'scope_organic_channel': "las sesiones del canal Búsqueda orgánica (incluye otros buscadores, no solo Google)",
+                'scope_all_traffic': "las sesiones de todas las fuentes de tráfico de GA4",
+                'cross_source_note': "Observación entre fuentes: las métricas de GA4 cubren todas las fuentes de tráfico y no se atribuyen a visitantes orgánicos de Google.",
+                'organic_channel_note': "El canal Búsqueda orgánica incluye otros buscadores; las métricas no son exclusivas de Google.",
+                'hybrid_engagement_gap_explanation': "La página '{page}' tiene {impressions} impresiones en GSC; {scope_label} muestran una tasa de interacción del {rate:.1f}%. Es una coincidencia observada, no una causa demostrada.",
+                'hybrid_key_event_gap_explanation': "La página '{page}' muestra una interacción del {rate:.1f}% pero una tasa de eventos clave de sesión del {ker:.2f}% para {scope_label}. Los eventos clave no son necesariamente conversiones verificadas.",
                 'low_ctr_explanation_poor_ranking': "La consulta '{query}' recibe {impressions} impresiones con CTR {ctr:.2f}% en la posición promedio {position:.1f}. La baja visibilidad por un mal posicionamiento probablemente contribuye al bajo CTR.",
                 'low_ctr_explanation_insufficient_data': "La consulta '{query}' tiene un CTR de {ctr:.2f}% con solo {impressions} impresiones. Tamaño de muestra insuficiente para confianza estadística.",
                 'ranking_opportunity_page_one': "La consulta '{query}' se posiciona en promedio en {position:.1f} con {impressions} impresiones. Típicamente en página 1; pequeñas mejoras en contenido o CTR podrían generar ganancias.",
@@ -524,9 +583,12 @@ class FrankenSight:
     
     def _normalize_url(self, url: str) -> str:
         """
-        Normalize URL for comparison.
+        Normalize URL for comparison (conservative).
         
-        Removes protocol, www, trailing slashes, and query parameters.
+        Removes protocol, www, default ports, trailing slashes and fragments,
+        and lowercases the host. Path case and percent-encoding are preserved.
+        Query parameters are preserved in original order, except tracking-only
+        parameters (utm_*, gclid, fbclid, ...) that do not identify a resource.
         
         Args:
             url: URL to normalize
@@ -541,25 +603,53 @@ class FrankenSight:
         # Preserve encoded path identity.
         
         # Parse URL
-        parsed = urlparse(url)
+        parsed = urlparse(url.strip())
         
         # Remove protocol and www
         path = parsed.path.rstrip('/')
         
-        # Remove query parameters and fragments
-        return (parsed.netloc.lower().removeprefix('www.') + (path or '/')) if parsed.netloc else (path or '/')
+        # Host: lowercase, drop www and default ports
+        host = parsed.netloc.lower().removeprefix('www.')
+        if host.endswith(':80') or host.endswith(':443'):
+            host = host.rsplit(':', 1)[0]
+        
+        # Keep resource-identifying query parameters; fragments are client-side only
+        kept = [p for p in parsed.query.split('&') if p and
+                not p.split('=', 1)[0].lower().startswith('utm_') and
+                p.split('=', 1)[0].lower() not in TRACKING_QUERY_PARAMS]
+        query = ('?' + '&'.join(kept)) if kept else ''
+        
+        return (host + (path or '/') + query) if host else ((path or '/') + query)
     
     def _analyze_gsc_low_ctr(
         self,
         records: List[Dict[str, Any]],
-        config: Dict[str, Any]
+        config: Dict[str, Any],
+        abstentions: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
-        """Analyze GSC records for low CTR opportunities with position-awareness and statistical confidence."""
+        """
+        Analyze GSC records for low CTR opportunities with position-awareness and statistical confidence.
+        
+        Each finding carries a 'ctr_assessment' that distinguishes:
+          - OBSERVED_BELOW_THRESHOLD: observed CTR < heuristic threshold (all findings)
+          - SUPPORTED_BELOW_THRESHOLD: Wilson upper bound < threshold
+          - INCONCLUSIVE: Wilson interval overlaps the threshold
+          - INSUFFICIENT_SAMPLE: impressions below the confidence minimum
+        Only SUPPORTED_BELOW_THRESHOLD is described as statistically supported.
+        
+        Statistical limitations (approximate test): impressions are not independent
+        trials (repeat users/sessions), expected CTR depends on position and SERP
+        layout, the threshold is a heuristic, and no correction for multiple
+        comparisons is applied across queries.
+        """
         findings = []
+        if abstentions is None:
+            abstentions = []
         threshold_ctr = config['gsc_low_ctr_threshold']
         threshold_impressions = config['gsc_high_impressions_threshold']
         min_impressions_confidence = config['min_impressions_for_ctr_confidence']
         good_position = config['gsc_good_position_threshold']
+        confidence_level = config.get('wilson_confidence_level', 0.95)
         lang = config.get('output_language', 'en')
         
         for record in records:
@@ -568,22 +658,46 @@ class FrankenSight:
             position = record.get('position')
             
             if impressions is None or ctr is None:
+                if record.get('query'):
+                    abstentions.append(self._abstention(
+                        'LOW_CTR', 'MISSING_METRIC',
+                        {'impressions': impressions, 'ctr': ctr},
+                        ['impressions', 'ctr'], query=record.get('query'), page=record.get('page')))
+                continue
+            
+            if ctr < threshold_ctr and impressions < threshold_impressions:
+                abstentions.append(self._abstention(
+                    'LOW_CTR', 'BELOW_IMPRESSION_GATE',
+                    {'observed_ctr': ctr, 'observed_impressions': impressions},
+                    {'min_impressions': threshold_impressions},
+                    query=record.get('query'), page=record.get('page')))
                 continue
             
             if impressions >= threshold_impressions and ctr < threshold_ctr:
                 query = record.get('query', 'N/A')
                 page = record.get('page', 'N/A')
-                clicks = record.get('clicks', 0)
+                clicks = record.get('clicks')
+                clicks_derived = not self._is_number(clicks)
+                if clicks_derived:
+                    # Reconstruct clicks from reported CTR for the interval only
+                    clicks = round(ctr * impressions)
                 
                 # Statistical confidence
                 has_sufficient_data = self._has_sufficient_sample_size(impressions, min_impressions_confidence)
-                ci_lower, ci_upper = self._wilson_confidence_interval(clicks, impressions)
+                ci_lower, ci_upper = self._wilson_confidence_interval(clicks, impressions, confidence_level)
+                
+                if not has_sufficient_data:
+                    statistical_status = 'INSUFFICIENT_SAMPLE'
+                elif ci_upper < threshold_ctr:
+                    statistical_status = 'SUPPORTED_BELOW_THRESHOLD'
+                else:
+                    statistical_status = 'INCONCLUSIVE'
                 
                 # Position-aware analysis
                 poor_ranking = position is not None and position > 10.0
                 
                 # Determine severity based on confidence and context
-                if not has_sufficient_data:
+                if statistical_status != 'SUPPORTED_BELOW_THRESHOLD':
                     severity = 'LOW'
                 elif poor_ranking:
                     severity = 'LOW'  # Low CTR with poor ranking is expected
@@ -602,6 +716,21 @@ class FrankenSight:
                     explanation = self._get_text('low_ctr_explanation', lang,
                                                   query=query, impressions=int(impressions),
                                                   ctr=ctr*100, threshold=threshold_ctr*100)
+                if has_sufficient_data:
+                    status_key = ('ctr_status_supported' if statistical_status == 'SUPPORTED_BELOW_THRESHOLD'
+                                  else 'ctr_status_inconclusive')
+                    explanation += self._get_text(status_key, lang, level=confidence_level*100,
+                                                  low=ci_lower*100, high=ci_upper*100,
+                                                  threshold=threshold_ctr*100)
+                if statistical_status != 'SUPPORTED_BELOW_THRESHOLD':
+                    abstentions.append(self._abstention(
+                        'LOW_CTR_STATISTICAL_SUPPORT',
+                        'CI_OVERLAPS_THRESHOLD' if statistical_status == 'INCONCLUSIVE' else 'INSUFFICIENT_SAMPLE',
+                        {'observed_ctr': ctr, 'observed_impressions': impressions,
+                         'wilson_ci': [ci_lower, ci_upper] if has_sufficient_data else None},
+                        {'threshold_ctr': threshold_ctr, 'wilson_upper_below_threshold': True,
+                         'min_impressions_for_confidence': min_impressions_confidence},
+                        query=query, page=page))
                 
                 # Position-aware recommendations
                 recommendations = []
@@ -642,6 +771,8 @@ class FrankenSight:
                 warnings = []
                 if not has_sufficient_data:
                     warnings.append(self._get_text('insufficient_sample', lang))
+                elif statistical_status == 'INCONCLUSIVE':
+                    warnings.append(self._get_text('ctr_inconclusive_warning', lang))
                 
                 finding = {
                     'finding_id': self._generate_finding_id(),
@@ -671,22 +802,39 @@ class FrankenSight:
                         'observed_impressions': impressions,
                         'observed_position': position,
                         'sufficient_sample': has_sufficient_data,
-                        'wilson_ci_95': [ci_lower, ci_upper] if has_sufficient_data else None
+                        'wilson_ci_95': [ci_lower, ci_upper] if has_sufficient_data else None,
+                        'wilson_confidence_level': confidence_level,
+                        'clicks_derived_from_ctr': clicks_derived,
+                        'statistical_status': statistical_status,
+                        'statistical_limitations': list(STATISTICAL_LIMITATIONS)
+                    },
+                    'ctr_assessment': {
+                        'observed_below_threshold': True,
+                        'statistical_status': statistical_status,
+                        'statistically_supported': statistical_status == 'SUPPORTED_BELOW_THRESHOLD',
+                        'method': 'APPROXIMATE_WILSON_INTERVAL'
                     },
                     'verification_status': 'UNVERIFIED'
                 }
                 
                 findings.append(finding)
         
+        # Multiple comparisons are not corrected; expose how many were made
+        for finding in findings:
+            finding['evidence']['comparisons_in_run'] = len(findings)
+        
         return findings
     
     def _analyze_gsc_ranking_opportunities(
         self,
         records: List[Dict[str, Any]],
-        config: Dict[str, Any]
+        config: Dict[str, Any],
+        abstentions: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
         """Analyze GSC records for ranking improvement opportunities with contextual positioning."""
         findings = []
+        if abstentions is None:
+            abstentions = []
         min_position = config['gsc_ranking_opportunity_min_position']
         max_position = config['gsc_ranking_opportunity_max_position']
         min_impressions = config['gsc_ranking_opportunity_min_impressions']
@@ -698,6 +846,14 @@ class FrankenSight:
             impressions = record.get('impressions')
             
             if position is None or impressions is None:
+                continue
+            
+            if min_position <= position <= max_position and impressions < min_impressions:
+                abstentions.append(self._abstention(
+                    'RANKING_OPPORTUNITY', 'BELOW_IMPRESSION_GATE',
+                    {'observed_position': position, 'observed_impressions': impressions},
+                    {'min_impressions': min_impressions},
+                    query=record.get('query'), page=record.get('page')))
                 continue
             
             if min_position <= position <= max_position and impressions >= min_impressions:
@@ -786,12 +942,23 @@ class FrankenSight:
     def _analyze_gsc_cannibalization(
         self,
         records: List[Dict[str, Any]],
-        config: Dict[str, Any]
+        config: Dict[str, Any],
+        abstentions: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
-        """Analyze GSC records for potential keyword cannibalization."""
-        findings = []
+        """
+        Analyze GSC records for potential keyword cannibalization.
         
-        # Group by query
+        Queries are compared by normalized text (case, accents, whitespace), so
+        variants on different URLs are detected together. Original query forms
+        are preserved in evidence. Pages are compared by conservative URL
+        normalization; distinct URLs are never merged.
+        """
+        findings = []
+        if abstentions is None:
+            abstentions = []
+        min_volume = 50
+        
+        # Group by normalized query; within each query, by normalized page
         query_pages = {}
         for record in records:
             query = record.get('query')
@@ -800,27 +967,48 @@ class FrankenSight:
             if not query or not page:
                 continue
             
-            if query not in query_pages:
-                query_pages[query] = []
-            
-            query_pages[query].append({
-                'page': page,
-                'impressions': record.get('impressions', 0),
-                'clicks': record.get('clicks', 0),
-                'position': record.get('position')
-            })
+            key = self._normalize_query_text(query)
+            entry = query_pages.setdefault(key, {'queries': [], 'pages': {}})
+            entry['queries'].extend(record.get('_variants') or [query])
+            entry['pages'].setdefault(self._normalize_url(page), []).append(record)
         
         # Find queries with multiple pages
-        for query, pages in query_pages.items():
-            pages = list({p['page']: p for p in pages if p.get('impressions') is not None}.values())
+        for key, entry in query_pages.items():
+            query = self._most_common_first(entry['queries'])
+            pages = []
+            for rows in entry['pages'].values():
+                impressions = self._sum_observed(rows, 'impressions')
+                if impressions is None:
+                    continue
+                weighted = [(r['position'], r['impressions']) for r in rows
+                            if self._is_number(r.get('position')) and self._is_number(r.get('impressions'))]
+                weight = sum(w for _, w in weighted)
+                pages.append({
+                    'page': self._most_common_first([r.get('page') for r in rows]),
+                    'impressions': impressions,
+                    'clicks': self._sum_observed(rows, 'clicks'),
+                    'position': sum(p * w for p, w in weighted) / weight if weight > 0 else None
+                })
+            
+            if len(entry['pages']) <= 1:
+                continue
             if len(pages) <= 1:
+                abstentions.append(self._abstention(
+                    'CANNIBALIZATION', 'MISSING_METRIC',
+                    {'distinct_pages': len(entry['pages']), 'pages_with_impressions': len(pages)},
+                    'impressions for at least 2 distinct pages', query=query, page='MULTIPLE'))
                 continue
             
             # Sort by impressions
             pages_sorted = sorted(pages, key=lambda x: x['impressions'], reverse=True)
             
-            if pages_sorted[0]['impressions'] < 50:
-                continue  # Skip low-volume queries
+            if pages_sorted[0]['impressions'] < min_volume:
+                # Skip low-volume queries
+                abstentions.append(self._abstention(
+                    'CANNIBALIZATION', 'BELOW_VOLUME_GATE',
+                    {'top_page_impressions': pages_sorted[0]['impressions'], 'page_count': len(pages)},
+                    {'min_top_page_impressions': min_volume}, query=query, page='MULTIPLE'))
+                continue
             
             finding = {
                 'finding_id': self._generate_finding_id(),
@@ -853,6 +1041,8 @@ class FrankenSight:
                 ],
                 'evidence': {
                     'query': query,
+                    'normalized_query': key,
+                    'query_variants': list(dict.fromkeys(entry['queries'])),
                     'page_count': len(pages),
                     'top_pages': pages_sorted[:3]
                 },
@@ -866,10 +1056,13 @@ class FrankenSight:
     def _analyze_ga4_low_engagement(
         self,
         records: List[Dict[str, Any]],
-        config: Dict[str, Any]
+        config: Dict[str, Any],
+        abstentions: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
         """Analyze GA4 records for low engagement rates."""
         findings = []
+        if abstentions is None:
+            abstentions = []
         threshold = config['ga4_low_engagement_threshold']
         min_sessions = config['ga4_high_traffic_threshold']
         
@@ -878,6 +1071,17 @@ class FrankenSight:
             engagement_rate = record.get('engagement_rate')
             
             if sessions is None or engagement_rate is None:
+                abstentions.append(self._abstention(
+                    'LOW_ENGAGEMENT', 'MISSING_METRIC',
+                    {'sessions': sessions, 'engagement_rate': engagement_rate},
+                    ['sessions', 'engagement_rate'], page=record.get('landing_page')))
+                continue
+            
+            if engagement_rate < threshold and sessions < min_sessions:
+                abstentions.append(self._abstention(
+                    'LOW_ENGAGEMENT', 'BELOW_SESSION_GATE',
+                    {'observed_engagement_rate': engagement_rate, 'observed_sessions': sessions},
+                    {'min_sessions': min_sessions}, page=record.get('landing_page')))
                 continue
             
             if sessions >= min_sessions and engagement_rate < threshold:
@@ -934,82 +1138,150 @@ class FrankenSight:
     def _analyze_ga4_conversion_opportunities(
         self,
         records: List[Dict[str, Any]],
-        config: Dict[str, Any]
+        config: Dict[str, Any],
+        abstentions: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
-        """Analyze GA4 records for conversion opportunities."""
+        """
+        Analyze GA4 records for key event opportunities.
+        
+        Terminology (GA4): key events are configured events, not necessarily
+        verified conversions. Three distinct metrics are kept apart:
+          - key_events: count of key events (one session may trigger several)
+          - key_events_per_session: key_events / sessions (can exceed 1)
+          - session_key_event_rate: share of sessions with >= 1 key event
+        A low-rate finding requires session_key_event_rate; it is never inferred
+        from events per session. Zero key events with sufficient sessions yields an
+        INVESTIGATION_SIGNAL, not a conversion diagnosis.
+        (Method name kept for public/backward compatibility.)
+        """
         findings = []
+        if abstentions is None:
+            abstentions = []
         min_sessions = config['ga4_high_traffic_threshold']
         low_key_event_threshold = config['ga4_low_key_event_rate_threshold']
+        lang = config.get('output_language', 'en')
         
         for record in records:
             sessions = record.get('sessions')
             key_events = record.get('key_events')
+            key_event_rate = record.get('session_key_event_rate')
+            landing_page = record.get('landing_page', 'N/A')
             
-            if sessions is None or key_events is None:
+            if sessions is None or (key_events is None and key_event_rate is None):
+                abstentions.append(self._abstention(
+                    'KEY_EVENT_OPPORTUNITY', 'MISSING_METRIC',
+                    {'sessions': sessions, 'key_events': key_events, 'session_key_event_rate': key_event_rate},
+                    ['sessions', 'key_events or session_key_event_rate'], page=landing_page))
                 continue
             
             if sessions < min_sessions:
+                if key_events == 0 or (key_event_rate is not None and key_event_rate < low_key_event_threshold):
+                    abstentions.append(self._abstention(
+                        'KEY_EVENT_OPPORTUNITY', 'BELOW_SESSION_GATE',
+                        {'observed_sessions': sessions, 'key_events': key_events,
+                         'session_key_event_rate': key_event_rate},
+                        {'min_sessions': min_sessions}, page=landing_page))
                 continue
             
-            key_event_rate = record.get('session_key_event_rate')
+            engagement_rate = record.get('engagement_rate')
+            key_events_per_session = key_events / sessions if key_events is not None and sessions > 0 else None
+            metrics = {
+                'sessions': sessions,
+                'key_events': key_events,
+                'key_events_per_session': key_events_per_session,
+                'session_key_event_rate': key_event_rate,
+                'key_event_rate': key_event_rate,  # backward-compatible alias of session_key_event_rate
+                'engagement_rate': engagement_rate
+            }
+            
+            if key_events == 0:
+                findings.append({
+                    'finding_id': self._generate_finding_id(),
+                    'source': 'GA4',
+                    'analysis_mode': 'ZERO_KEY_EVENTS_SIGNAL',
+                    'signal_type': 'INVESTIGATION_SIGNAL',
+                    'severity': 'MEDIUM',
+                    'page': landing_page,
+                    'metrics': metrics,
+                    'rule': f"key_events == 0 with sessions >= {min_sessions}",
+                    'explanation': self._get_text('zero_key_events_explanation', lang,
+                                                  page=landing_page, sessions=int(sessions), scope=''),
+                    'possible_causes': [
+                        'No key event configured for the actions available on this page',
+                        'Tracking or tag implementation issue',
+                        'Page purpose is informational and no key event is expected',
+                        'Visitors do not complete the tracked actions'
+                    ],
+                    'recommendations': [
+                        'Verify which key events are configured in GA4',
+                        'Check tag firing for those events on this page (e.g., DebugView)',
+                        'Confirm whether this page is expected to produce key events',
+                        'Only after tracking is verified, review calls-to-action'
+                    ],
+                    'evidence': {
+                        'min_sessions': min_sessions,
+                        'observed_sessions': sessions,
+                        'observed_key_events': key_events,
+                        'observed_session_key_event_rate': key_event_rate
+                    },
+                    'verification_status': 'UNVERIFIED'
+                })
+                continue
+            
             if key_event_rate is None:
+                # Events per session cannot be converted into a session rate
+                abstentions.append(self._abstention(
+                    'KEY_EVENT_OPPORTUNITY', 'MISSING_SESSION_KEY_EVENT_RATE',
+                    {'observed_sessions': sessions, 'observed_key_events': key_events,
+                     'key_events_per_session': key_events_per_session},
+                    ['session_key_event_rate'], page=landing_page))
                 continue
             
             if key_event_rate < low_key_event_threshold:
-                landing_page = record.get('landing_page', 'N/A')
-                engagement_rate = record.get('engagement_rate')
-                
-                finding = {
+                findings.append({
                     'finding_id': self._generate_finding_id(),
                     'source': 'GA4',
-                    'analysis_mode': 'CONVERSION_OPPORTUNITY',
+                    'analysis_mode': 'CONVERSION_OPPORTUNITY',  # mode name kept for compatibility
+                    'signal_type': 'INVESTIGATION_SIGNAL',
                     'severity': 'HIGH',
                     'page': landing_page,
-                    'metrics': {
-                        'sessions': sessions,
-                        'key_events': key_events,
-                        'key_event_rate': key_event_rate,
-                        'engagement_rate': engagement_rate
-                    },
+                    'metrics': metrics,
                     'rule': (
-                        f"Key event rate < {low_key_event_threshold * 100}% with "
+                        f"Session key event rate < {low_key_event_threshold * 100}% with "
                         f"sessions >= {min_sessions}"
                     ),
-                    'explanation': (
-                        f"Landing page '{landing_page}' receives {int(sessions)} sessions but "
-                        f"generates only {int(key_events)} key events "
-                        f"({key_event_rate * 100:.2f}% rate), indicating conversion optimization potential."
-                    ),
+                    'explanation': self._get_text('low_session_key_event_rate_explanation', lang,
+                                                  page=landing_page, sessions=int(sessions),
+                                                  rate=key_event_rate * 100,
+                                                  threshold=low_key_event_threshold * 100),
                     'possible_causes': [
-                        'Conversion funnel friction or barriers',
+                        'Friction or barriers before the key event action',
                         'Unclear value proposition',
                         'Missing or weak calls-to-action',
                         'Trust signals or social proof lacking',
-                        'Technical issues preventing conversion completion',
-                        'Traffic quality mismatch with conversion goals'
+                        'Technical or tracking issues preventing key event recording',
+                        'Traffic intent mismatch with the tracked key events'
                     ],
                     'recommendations': [
-                        'Analyze conversion funnel drop-off points',
+                        'Verify key event configuration and tracking first',
+                        'Analyze drop-off points before the key event action',
                         'Strengthen value proposition and benefits communication',
-                        'Improve CTA visibility and persuasiveness',
+                        'Improve CTA visibility and clarity',
                         'Add trust signals (reviews, testimonials, security badges)',
-                        'Simplify conversion process',
-                        'Conduct A/B testing on key conversion elements'
+                        'A/B test elements tied to the key event'
                     ],
                     'evidence': {
                         'min_sessions': min_sessions,
                         'low_key_event_threshold': low_key_event_threshold,
                         'observed_sessions': sessions,
                         'observed_key_events': key_events,
-                        'observed_key_event_rate': key_event_rate
+                        'observed_key_event_rate': key_event_rate,
+                        'observed_key_events_per_session': key_events_per_session
                     },
                     'verification_status': 'UNVERIFIED'
-                }
-                
-                findings.append(finding)
+                })
         
         return findings
-    
     
     def _group_query_variants(
         self,
@@ -1033,9 +1305,10 @@ class FrankenSight:
         if not config.get('normalize_query_variants', False):
             return records
         
-        # Group records by (normalized query, page) so variants are merged only
-        # within the same URL. Different URLs stay separate, which keeps them
-        # visible to cannibalization analysis and avoids cross-page metric merging.
+        # Group records by (normalized query, normalized page) so variants are
+        # merged only within the same URL. Different URLs stay separate, which keeps
+        # them visible to cannibalization analysis and avoids cross-page metric merging.
+        # Page keys use conservative URL normalization (see _normalize_url).
         # Records without a query (page-level rows) are passed through unchanged.
         # 'ordered' keeps first-occurrence order for deterministic output.
         variant_groups = {}
@@ -1049,7 +1322,8 @@ class FrankenSight:
                 continue
             
             normalized = self._normalize_query_text(query)
-            group_key = (normalized, record.get('page'))
+            page = record.get('page')
+            group_key = (normalized, self._normalize_url(page) if page else None)
             
             if group_key not in variant_groups:
                 variant_groups[group_key] = []
@@ -1069,25 +1343,21 @@ class FrankenSight:
                 # Single variant, keep as-is
                 aggregated_records.append(group[0])
             else:
-                # Multiple variants, aggregate
-                total_clicks = 0
-                total_impressions = 0
+                # Multiple variants, aggregate. Missing metrics stay None when no
+                # valid observation exists (missing is not the same as observed zero).
+                total_clicks = self._sum_observed(group, 'clicks')
+                total_impressions = self._sum_observed(group, 'impressions')
                 
-                for r in group:
-                    clicks = r.get('clicks')
-                    impressions = r.get('impressions')
-                    if clicks is not None:
-                        total_clicks += clicks
-                    if impressions is not None:
-                        total_impressions += impressions
-                
-                # Recalculate CTR from aggregated data
-                aggregated_ctr = total_clicks / total_impressions if total_impressions > 0 else 0.0
+                # Recalculate CTR only from rows where both clicks and impressions exist
+                paired = [r for r in group if self._is_number(r.get('clicks')) and self._is_number(r.get('impressions'))]
+                paired_impressions = sum(r['impressions'] for r in paired)
+                aggregated_ctr = (sum(r['clicks'] for r in paired) / paired_impressions
+                                  if paired_impressions > 0 else None)
                 
                 # Impression-weighted average position
-                position_values = [(r.get('position', 0), r.get('impressions', 0)) 
-                                   for r in group 
-                                   if r.get('position') is not None and r.get('impressions') is not None]
+                position_values = [(r['position'], r['impressions'])
+                                   for r in group
+                                   if self._is_number(r.get('position')) and self._is_number(r.get('impressions'))]
                 
                 if position_values:
                     total_weighted = sum(pos * imp for pos, imp in position_values)
@@ -1097,16 +1367,12 @@ class FrankenSight:
                     aggregated_position = None
                 
                 # Keep the most common original query; ties resolve to the first
-                # occurrence. dict.fromkeys preserves first-seen order and max()
-                # returns the first maximal element, so the result is deterministic.
-                original_queries = [r.get('query') for r in group if r.get('query')]
-                if original_queries:
-                    primary_query = max(dict.fromkeys(original_queries), key=original_queries.count)
-                else:
-                    primary_query = group[0].get('query', 'N/A')
+                # occurrence (deterministic, see _most_common_first).
+                primary_query = self._most_common_first([r.get('query') for r in group]) or 'N/A'
                 
-                # All records in the group share the same page (part of group key)
-                primary_page = group[0].get('page')
+                # All records share the same normalized page; keep the most common original form
+                original_pages = [r.get('page') for r in group]
+                primary_page = self._most_common_first(original_pages)
                 
                 aggregated_record = {
                     'query': primary_query,
@@ -1118,11 +1384,56 @@ class FrankenSight:
                     '_variants': [r.get('query') for r in group],
                     '_variant_count': len(group)
                 }
+                if len(set(p for p in original_pages if p)) > 1:
+                    aggregated_record['_page_variants'] = list(dict.fromkeys(p for p in original_pages if p))
                 
                 aggregated_records.append(aggregated_record)
         
         return aggregated_records
     
+    @staticmethod
+    def _is_number(value) -> bool:
+        """True for int/float values (bool excluded)."""
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    
+    def _sum_observed(self, rows: List[Dict[str, Any]], key: str) -> Optional[float]:
+        """Sum valid observations of a metric; None when no valid observation exists."""
+        values = [r.get(key) for r in rows if self._is_number(r.get(key))]
+        return sum(values) if values else None
+    
+    @staticmethod
+    def _most_common_first(values: List[Any]) -> Any:
+        """
+        Most frequent non-empty value; ties resolve to the first occurrence.
+        dict.fromkeys preserves first-seen order and max() returns the first
+        maximal element, so the result is deterministic.
+        """
+        present = [v for v in values if v]
+        if not present:
+            return None
+        return max(dict.fromkeys(present), key=present.count)
+    
+    def _abstention(
+        self,
+        rule: str,
+        reason_code: str,
+        evidence: Dict[str, Any],
+        requirement: Any,
+        query: Optional[str] = None,
+        page: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Build an abstention record: explains why a finding (or a stronger claim)
+        was not produced. Abstentions are kept separate from findings.
+        """
+        return {
+            'rule': rule,
+            'query': query,
+            'page': page,
+            'reason_code': reason_code,
+            'evidence': evidence,
+            'requirement': requirement
+        }    
     def analyze_records(
         self,
         records: List[Dict[str, Any]],
@@ -1141,6 +1452,7 @@ class FrankenSight:
             Dictionary with:
               - summary: Analysis summary
               - findings: List of findings
+              - abstentions: Why findings or stronger claims were withheld
               - reasoning_method: 'DETERMINISTIC'
               - verification_status: 'TESTED' or 'UNVERIFIED'
         """
@@ -1151,6 +1463,7 @@ class FrankenSight:
         
         findings = []
         warnings = []
+        abstentions = []
         
         if source == 'GSC':
             # Apply query variant grouping if enabled
@@ -1158,19 +1471,23 @@ class FrankenSight:
                 records = self._group_query_variants(records, analysis_config)
             
             # GSC analysis modes
-            findings.extend(self._analyze_gsc_low_ctr(records, analysis_config))
-            findings.extend(self._analyze_gsc_ranking_opportunities(records, analysis_config))
+            findings.extend(self._analyze_gsc_low_ctr(records, analysis_config, abstentions))
+            findings.extend(self._analyze_gsc_ranking_opportunities(records, analysis_config, abstentions))
             
-            # Cannibalization requires query and page columns
-            if records and 'query' in records[0] and 'page' in records[0]:
-                findings.extend(self._analyze_gsc_cannibalization(records, analysis_config))
+            # Cannibalization requires query and page columns (any record, since
+            # page-only records may appear first)
+            if any(r.get('query') and r.get('page') for r in records):
+                findings.extend(self._analyze_gsc_cannibalization(records, analysis_config, abstentions))
             else:
                 warnings.append('Cannibalization analysis skipped: requires query and page columns')
+                abstentions.append(self._abstention(
+                    'CANNIBALIZATION', 'MISSING_DIMENSION',
+                    {'records': len(records)}, ['query', 'page']))
         
         elif source == 'GA4':
             # GA4 analysis modes
-            findings.extend(self._analyze_ga4_low_engagement(records, analysis_config))
-            findings.extend(self._analyze_ga4_conversion_opportunities(records, analysis_config))
+            findings.extend(self._analyze_ga4_low_engagement(records, analysis_config, abstentions))
+            findings.extend(self._analyze_ga4_conversion_opportunities(records, analysis_config, abstentions))
         
         else:
             warnings.append(f'Unknown source: {source}')
@@ -1184,12 +1501,14 @@ class FrankenSight:
                 'records_processed': len(records),
                 'records_rejected': 0,
                 'findings_count': len(findings),
+                'abstentions_count': len(abstentions),
                 'warnings': warnings,
                 'latency_ms': latency_ms,
                 'reasoning_method': 'DETERMINISTIC',
                 'verification_status': 'TESTED'  # Structural checks are tested
             },
-            'findings': findings
+            'findings': findings,
+            'abstentions': abstentions
         }
     
     def analyze_csv(
@@ -1237,6 +1556,7 @@ class FrankenSight:
         return {
             'summary': summary,
             'findings': analysis_result['findings'],
+            'abstentions': analysis_result['abstentions'],
             'load_result': load_result
         }
     
@@ -1269,11 +1589,50 @@ class FrankenSight:
         
         findings = []
         warnings = []
+        abstentions = []
+        lang = analysis_config.get('output_language', 'en')
         
         # Explicit reporting periods are required for cross-source conclusions.
         periods_verified = bool(analysis_config.get('gsc_period') and analysis_config.get('gsc_period') == analysis_config.get('ga4_period'))
         if not periods_verified:
             warnings.append('Reporting periods missing or incompatible; hybrid findings suppressed')
+            abstentions.append(self._abstention(
+                'HYBRID', 'PERIODS_UNVERIFIED',
+                {'gsc_period': analysis_config.get('gsc_period'), 'ga4_period': analysis_config.get('ga4_period')},
+                'gsc_period == ga4_period'))
+        
+        # Attribution scope: prefer Google organic (source / medium); fall back to
+        # the Organic Search channel (all search engines); otherwise compare all
+        # traffic as a cross-source observation without attributing it to Google.
+        if any(r.get('source_medium') or (r.get('source') and r.get('medium')) for r in ga4_records):
+            attribution_scope = 'GOOGLE_ORGANIC'
+        elif any(r.get('channel') for r in ga4_records):
+            attribution_scope = 'ORGANIC_SEARCH_CHANNEL'
+            warnings.append(self._get_text('organic_channel_note', lang))
+        else:
+            attribution_scope = 'ALL_TRAFFIC'
+            warnings.append(self._get_text('cross_source_note', lang))
+        
+        def in_scope(record):
+            if attribution_scope == 'GOOGLE_ORGANIC':
+                source_medium = record.get('source_medium')
+                if source_medium:
+                    return [part.strip().lower() for part in str(source_medium).split('/')] == ['google', 'organic']
+                return (str(record.get('source') or '').strip().lower() == 'google' and
+                        str(record.get('medium') or '').strip().lower() == 'organic')
+            if attribution_scope == 'ORGANIC_SEARCH_CHANNEL':
+                return self._normalize_query_text(str(record.get('channel') or '')) in ORGANIC_SEARCH_CHANNELS
+            return True
+        
+        scope_label = self._get_text({'GOOGLE_ORGANIC': 'scope_google_organic',
+                                      'ORGANIC_SEARCH_CHANNEL': 'scope_organic_channel',
+                                      'ALL_TRAFFIC': 'scope_all_traffic'}[attribution_scope], lang)
+        scope_note = {'GOOGLE_ORGANIC': None,
+                      'ORGANIC_SEARCH_CHANNEL': self._get_text('organic_channel_note', lang),
+                      'ALL_TRAFFIC': self._get_text('cross_source_note', lang)}[attribution_scope]
+        observation_type = 'CROSS_SOURCE_OBSERVATION' if attribution_scope == 'ALL_TRAFFIC' else 'SCOPED_ORGANIC_OBSERVATION'
+        scoped_severity = 'MEDIUM' if attribution_scope == 'ALL_TRAFFIC' else 'HIGH'
+        
         # Build GSC page index
         gsc_index = {}
         for record in gsc_records:
@@ -1308,17 +1667,27 @@ class FrankenSight:
                 
                 # Combine metrics for analysis
                 gsc_data = gsc_index[normalized_url]
-                ga4_data = ga4_index[normalized_url]
+                ga4_all = ga4_index[normalized_url]
+                ga4_data = [r for r in ga4_all if in_scope(r)]
                 
                 # Do not substitute zero for missing metrics.
                 def total(rows, key):
                     values = [r.get(key) for r in rows]
-                    return sum(values) if all(isinstance(v, (int, float)) for v in values) else None
+                    return sum(values) if values and all(isinstance(v, (int, float)) for v in values) else None
                 def weighted(rows, metric, weight):
-                    if any(not isinstance(r.get(k), (int, float)) for r in rows for k in (metric, weight)):
+                    if not rows or any(not isinstance(r.get(k), (int, float)) for r in rows for k in (metric, weight)):
                         return None
                     denominator = sum(r[weight] for r in rows)
                     return sum(r[metric] * r[weight] for r in rows) / denominator if denominator > 0 else None
+                if not periods_verified:
+                    continue
+                if not ga4_data:
+                    abstentions.append(self._abstention(
+                        'HYBRID', 'NO_IN_SCOPE_TRAFFIC',
+                        {'attribution_scope': attribution_scope, 'ga4_rows_all_sources': len(ga4_all),
+                         'ga4_sessions_all_sources': total(ga4_all, 'sessions')},
+                        'GA4 rows matching the attribution scope', page=normalized_url))
+                    continue
                 total_impressions = total(gsc_data, 'impressions')
                 total_clicks = total(gsc_data, 'clicks')
                 avg_position = weighted(gsc_data, 'position', 'impressions')
@@ -1326,8 +1695,19 @@ class FrankenSight:
                 total_key_events = total(ga4_data, 'key_events')
                 avg_engagement_rate = weighted(ga4_data, 'engagement_rate', 'sessions')
                 session_key_event_rate = weighted(ga4_data, 'session_key_event_rate', 'sessions')
-                if not periods_verified:
-                    continue
+                attribution = {
+                    'attribution_scope': attribution_scope,
+                    'observation_type': observation_type,
+                    'ga4_rows_in_scope': len(ga4_data),
+                    'ga4_rows_all_sources': len(ga4_all),
+                    'attribution_note': scope_note
+                }
+                
+                if total_impressions is None or avg_engagement_rate is None:
+                    abstentions.append(self._abstention(
+                        'ACQUISITION_ENGAGEMENT_GAP', 'MISSING_METRIC',
+                        {'gsc_impressions': total_impressions, 'ga4_engagement_rate': avg_engagement_rate},
+                        ['impressions', 'engagement_rate', 'sessions'], page=normalized_url))
 
                 # Hybrid opportunity: high GSC visibility + low GA4 engagement
                 if (total_impressions is not None and total_impressions >= analysis_config['gsc_high_impressions_threshold'] and 
@@ -1338,8 +1718,9 @@ class FrankenSight:
                         'finding_id': self._generate_finding_id(),
                         'source': 'HYBRID',
                         'analysis_mode': 'ACQUISITION_ENGAGEMENT_GAP',
-                        'severity': 'HIGH',
+                        'severity': scoped_severity,
                         'page': normalized_url,
+                        **attribution,
                         'metrics': {
                             'gsc_impressions': total_impressions,
                             'gsc_clicks': total_clicks,
@@ -1352,11 +1733,10 @@ class FrankenSight:
                             'High search visibility (impressions >= 100) with low engagement '
                             'rate (< 30%)'
                         ),
-                        'explanation': (
-                            f"Page '{normalized_url}' achieves strong search visibility with "
-                            f"{int(total_impressions)} impressions but fails to engage visitors "
-                            f"(engagement rate: {avg_engagement_rate * 100:.1f}%)."
-                        ),
+                        'explanation': self._get_text('hybrid_engagement_gap_explanation', lang,
+                                                      page=normalized_url, impressions=int(total_impressions),
+                                                      scope_label=scope_label, rate=avg_engagement_rate * 100)
+                                       + ((' ' + scope_note) if scope_note else ''),
                         'possible_causes': [
                             'Search intent mismatch between query and landing page content',
                             'Poor page experience or slow load time',
@@ -1370,65 +1750,77 @@ class FrankenSight:
                             'Add compelling content that matches visitor intent',
                             'Implement engagement elements (video, interactive tools)'
                         ],
+                        'warnings': [scope_note] if scope_note else [],
                         'evidence': {
                             'gsc_records': len(gsc_data),
                             'ga4_records': len(ga4_data),
                             'gsc_impressions': total_impressions,
-                            'ga4_engagement_rate': avg_engagement_rate
+                            'ga4_engagement_rate': avg_engagement_rate,
+                            'attribution_scope': attribution_scope
                         },
                         'verification_status': 'UNVERIFIED'
                     }
                     findings.append(finding)
                 
-                # Hybrid opportunity: good engagement but low conversions
-                if (total_sessions is not None and total_sessions >= 100 and 
-                    avg_engagement_rate is not None and 
-                    avg_engagement_rate >= 0.50 and
-                    session_key_event_rate is not None and session_key_event_rate < 0.02):
+                # Hybrid opportunity: good engagement but low session key event rate
+                good_engagement = (total_sessions is not None and total_sessions >= 100 and
+                                   avg_engagement_rate is not None and avg_engagement_rate >= 0.50)
+                if good_engagement and session_key_event_rate is None:
+                    abstentions.append(self._abstention(
+                        'ENGAGEMENT_CONVERSION_GAP', 'MISSING_SESSION_KEY_EVENT_RATE',
+                        {'ga4_sessions': total_sessions, 'ga4_key_events': total_key_events,
+                         'key_events_per_session': (total_key_events / total_sessions
+                                                    if total_key_events is not None and total_sessions else None)},
+                        ['session_key_event_rate'], page=normalized_url))
+                if good_engagement and session_key_event_rate is not None and session_key_event_rate < 0.02:
                     
                     finding = {
                         'finding_id': self._generate_finding_id(),
                         'source': 'HYBRID',
-                        'analysis_mode': 'ENGAGEMENT_CONVERSION_GAP',
-                        'severity': 'HIGH',
+                        'analysis_mode': 'ENGAGEMENT_CONVERSION_GAP',  # mode name kept for compatibility
+                        'signal_type': 'INVESTIGATION_SIGNAL',
+                        'severity': scoped_severity,
                         'page': normalized_url,
+                        **attribution,
                         'metrics': {
                             'gsc_impressions': total_impressions,
                             'gsc_clicks': total_clicks,
                             'ga4_sessions': total_sessions,
                             'ga4_engagement_rate': avg_engagement_rate,
                             'ga4_key_events': total_key_events,
-                            'key_event_rate': session_key_event_rate
+                            'session_key_event_rate': session_key_event_rate,
+                            'key_event_rate': session_key_event_rate  # backward-compatible alias
                         },
                         'rule': (
-                            'Good engagement (rate >= 50%) but low conversion rate (< 2%)'
+                            'Good engagement (rate >= 50%) but low session key event rate (< 2%)'
                         ),
-                        'explanation': (
-                            f"Page '{normalized_url}' successfully engages visitors "
-                            f"({avg_engagement_rate * 100:.1f}% engagement rate) but fails "
-                            f"to convert them to key events "
-                            f"({session_key_event_rate * 100:.2f}% conversion rate)."
-                        ),
+                        'explanation': self._get_text('hybrid_key_event_gap_explanation', lang,
+                                                      page=normalized_url, rate=avg_engagement_rate * 100,
+                                                      ker=session_key_event_rate * 100, scope_label=scope_label)
+                                       + ((' ' + scope_note) if scope_note else ''),
                         'possible_causes': [
                             'Missing or weak calls-to-action',
-                            'Conversion funnel friction',
+                            'Friction before the key event action',
                             'Insufficient trust signals',
                             'Unclear value proposition',
-                            'Technical barriers to conversion'
+                            'Key event not configured or not firing on this page'
                         ],
                         'recommendations': [
+                            'Verify key event configuration and tracking first',
                             'Add or improve calls-to-action',
-                            'Simplify conversion process',
                             'Add trust signals and social proof',
                             'Clarify value proposition',
-                            'Test conversion elements with A/B testing',
-                            'Review conversion funnel for drop-off points'
+                            'A/B test elements tied to the key event',
+                            'Review drop-off points before the key event action'
                         ],
+                        'warnings': [scope_note] if scope_note else [],
                         'evidence': {
                             'ga4_sessions': total_sessions,
                             'ga4_engagement_rate': avg_engagement_rate,
                             'ga4_key_events': total_key_events,
-                            'key_event_rate': session_key_event_rate
+                            'session_key_event_rate': session_key_event_rate,
+                            'key_event_rate': session_key_event_rate,
+                            'attribution_scope': attribution_scope
                         },
                         'verification_status': 'UNVERIFIED'
                     }
@@ -1441,6 +1833,11 @@ class FrankenSight:
             warnings.append(f'{unmatched_gsc} GSC pages could not be matched with GA4 data')
         if unmatched_ga4 > 0:
             warnings.append(f'{unmatched_ga4} GA4 landing pages could not be matched with GSC data')
+        if unmatched_gsc > 0 or unmatched_ga4 > 0:
+            abstentions.append(self._abstention(
+                'HYBRID', 'UNMATCHED_PAGES',
+                {'unmatched_gsc_pages': unmatched_gsc, 'unmatched_ga4_pages': unmatched_ga4},
+                'page present in both GSC and GA4 after URL normalization'))
         
         latency_ms = int((time.perf_counter() - start_time) * 1000)
         
@@ -1454,12 +1851,15 @@ class FrankenSight:
                 'unmatched_gsc_pages': unmatched_gsc,
                 'unmatched_ga4_pages': unmatched_ga4,
                 'findings_count': len(findings),
+                'abstentions_count': len(abstentions),
+                'attribution_scope': attribution_scope,
                 'warnings': warnings,
                 'latency_ms': latency_ms,
                 'reasoning_method': 'DETERMINISTIC',
                 'verification_status': 'TESTED'
             },
             'findings': findings,
+            'abstentions': abstentions,
             'matched_pages': len(matched_pages),
             'unmatched_gsc': unmatched_gsc,
             'unmatched_ga4': unmatched_ga4
@@ -2285,6 +2685,151 @@ consulta ejemplo,5,1200,0.42%,3.5
         assert len(cannibal_findings) == 1, "Query on two URLs must remain eligible for cannibalization"
         print("[OK] Demo 18 passed - Query-page relationships preserved")
         
+        abstention_keys = {'rule', 'query', 'page', 'reason_code', 'evidence', 'requirement'}
+        
+        def _check_abstentions(result):
+            items = result['abstentions']
+            assert result['summary']['abstentions_count'] == len(items), "Summary must count abstentions"
+            assert all(set(a) == abstention_keys for a in items), "Abstention structure must be complete"
+            return {a['reason_code'] for a in items}
+        
+        # Demo 19: Regression - conservative normalization
+        print("\n[DEMO 19] Regression: conservative URL and query normalization")
+        print("-" * 80)
+        nu = frankensight._normalize_url
+        assert nu('https://www.Example.com/Page/') == nu('http://example.com/Page'), "Host case, www, slash"
+        assert nu('https://example.com/Page') != nu('https://example.com/page'), "Path case must be preserved"
+        assert nu('https://example.com/p?id=1') != nu('https://example.com/p?id=2'), "Query params must be preserved"
+        assert nu('https://example.com/p?utm_source=x&gclid=1') == nu('https://example.com/p'), "Tracking params removed"
+        assert nu('https://example.com/p#top') == nu('https://example.com/p'), "Fragments removed"
+        norm_records = [
+            {'query': 'SEO Tips', 'page': 'https://example.com/seo/', 'clicks': 4.0, 'impressions': 100.0, 'ctr': 0.04, 'position': 3.0},
+            {'query': 'seo tips', 'page': 'https://www.example.com/seo', 'clicks': 6.0, 'impressions': 300.0, 'ctr': 0.02, 'position': 5.0},
+            {'query': 'item', 'page': 'https://example.com/p?id=1', 'clicks': 1.0, 'impressions': 60.0, 'ctr': 0.0167, 'position': 6.0},
+            {'query': 'Item', 'page': 'https://example.com/p?id=2', 'clicks': 2.0, 'impressions': 70.0, 'ctr': 0.0286, 'position': 7.0},
+            {'query': 'no clicks', 'page': '/x', 'clicks': None, 'impressions': 10.0, 'ctr': None, 'position': 9.0},
+            {'query': 'No Clicks', 'page': '/x', 'clicks': None, 'impressions': 20.0, 'ctr': None, 'position': 9.0},
+        ]
+        grouped_norm = frankensight._group_query_variants(norm_records, config_with_grouping)
+        seo = [r for r in grouped_norm if r['query'] == 'SEO Tips']
+        assert len(seo) == 1 and seo[0]['clicks'] == 10.0 and len(seo[0]['_page_variants']) == 2, \
+            "Same resource (slash/www) must group and keep original page forms"
+        assert len([r for r in grouped_norm if 'item' in r['query'].lower()]) == 2, "Distinct ?id= pages must not merge"
+        missing = [r for r in grouped_norm if 'clicks' in r['query'].lower()][0]
+        assert missing['clicks'] is None and missing['ctr'] is None and missing['impressions'] == 30.0, \
+            "Missing metrics must stay None, observed metrics must be summed"
+        assert _totals(grouped_norm) == _totals(norm_records), "Clicks/impressions must be conserved"
+        variant_cannibal = [
+            {'query': 'Running Shoes', 'page': '/a', 'clicks': 10.0, 'impressions': 400.0, 'ctr': 0.025, 'position': 4.0},
+            {'query': 'running shoes', 'page': '/b', 'clicks': 5.0, 'impressions': 300.0, 'ctr': 0.0167, 'position': 8.0},
+        ]
+        vc_findings = frankensight._analyze_gsc_cannibalization(variant_cannibal, config_with_grouping)
+        assert len(vc_findings) == 1, "Query variants on different URLs must be detected as cannibalization"
+        assert set(vc_findings[0]['evidence']['query_variants']) == {'Running Shoes', 'running shoes'}, \
+            "Original query forms must be preserved"
+        assert vc_findings[0]['metrics']['page_count'] == 2
+        print(f"  Grouped records: {len(grouped_norm)}; cannibalization variants: {vc_findings[0]['evidence']['query_variants']}")
+        print("[OK] Demo 19 passed - Conservative normalization")
+        
+        # Demo 20: Regression - Wilson-based statistical claims and abstentions
+        print("\n[DEMO 20] Regression: Wilson interval decides statistical claims")
+        print("-" * 80)
+        ctr_records = [
+            {'query': 'supported low', 'page': '/s', 'clicks': 5.0, 'impressions': 1000.0, 'ctr': 0.005, 'position': 2.0},
+            {'query': 'overlap low', 'page': '/o', 'clicks': 2.0, 'impressions': 150.0, 'ctr': 0.0133, 'position': 4.0},
+            {'query': 'tiny sample', 'page': '/t', 'clicks': 1.0, 'impressions': 80.0, 'ctr': 0.0125, 'position': 3.0},
+        ]
+        ctr_result = frankensight.analyze_records(ctr_records, 'GSC')
+        by_query = {f['query']: f for f in ctr_result['findings'] if f['analysis_mode'] == 'LOW_CTR'}
+        sup, ovl = by_query['supported low'], by_query['overlap low']
+        assert sup['ctr_assessment']['statistical_status'] == 'SUPPORTED_BELOW_THRESHOLD' and sup['severity'] == 'MEDIUM'
+        assert sup['evidence']['wilson_ci_95'][1] < DEFAULT_CONFIG['gsc_low_ctr_threshold']
+        assert 'statistically supported' in sup['explanation'] and 'significantly' not in sup['explanation']
+        assert ovl['ctr_assessment']['statistical_status'] == 'INCONCLUSIVE' and not ovl['ctr_assessment']['statistically_supported']
+        assert ovl['severity'] == 'LOW' and 'inconclusive' in ovl['explanation'] and 'significantly' not in ovl['explanation']
+        assert 'tiny sample' not in by_query, "Below impression gate must not produce a finding"
+        assert set(STATISTICAL_LIMITATIONS) == set(sup['evidence']['statistical_limitations'])
+        assert sup['evidence']['comparisons_in_run'] == len(by_query)
+        reasons = _check_abstentions(ctr_result)
+        assert {'CI_OVERLAPS_THRESHOLD', 'BELOW_IMPRESSION_GATE'} <= reasons, f"Missing abstentions: {reasons}"
+        small_conf = frankensight.analyze_records(ctr_records[1:2], 'GSC', {'min_impressions_for_ctr_confidence': 200})
+        assert small_conf['findings'][0]['ctr_assessment']['statistical_status'] == 'INSUFFICIENT_SAMPLE'
+        assert 'INSUFFICIENT_SAMPLE' in _check_abstentions(small_conf)
+        es_result = frankensight.analyze_records(ctr_records, 'GSC', {'output_language': 'es'})
+        assert all('significativamente' not in f['explanation'] for f in es_result['findings'] if f['analysis_mode'] == 'LOW_CTR')
+        print(f"  Statuses: { {q: f['ctr_assessment']['statistical_status'] for q, f in by_query.items()} }")
+        print(f"  Abstention reasons: {sorted(reasons)}")
+        print("[OK] Demo 20 passed - Statistical claims gated by Wilson interval")
+        
+        # Demo 21: Regression - hybrid attribution scope
+        print("\n[DEMO 21] Regression: hybrid attribution scope")
+        print("-" * 80)
+        hy_gsc = [{'page': 'https://example.com/a', 'clicks': 40, 'impressions': 2000, 'ctr': 0.02, 'position': 5.0}]
+        hy_cfg = {'website_origin': 'https://example.com', 'gsc_period': 'p1', 'ga4_period': 'p1'}
+        sm_rows = [
+            {'landing_page': '/a', 'source_medium': 'google / organic', 'sessions': 200, 'engagement_rate': 0.20, 'key_events': 1},
+            {'landing_page': '/a', 'source_medium': 'bing / organic', 'sessions': 800, 'engagement_rate': 0.90, 'key_events': 9},
+        ]
+        r_sm = frankensight.analyze_hybrid(hy_gsc, sm_rows, hy_cfg)
+        gap = [f for f in r_sm['findings'] if f['analysis_mode'] == 'ACQUISITION_ENGAGEMENT_GAP']
+        assert r_sm['summary']['attribution_scope'] == 'GOOGLE_ORGANIC'
+        assert len(gap) == 1 and gap[0]['ga4_rows_in_scope'] == 1 and gap[0]['metrics']['ga4_sessions'] == 200, \
+            "Only google / organic rows must be used"
+        assert 'google / organic' in gap[0]['explanation'] and 'not a demonstrated cause' in gap[0]['explanation']
+        ch_rows = [
+            {'landing_page': '/a', 'channel': 'Organic Search', 'sessions': 200, 'engagement_rate': 0.20},
+            {'landing_page': '/a', 'channel': 'Direct', 'sessions': 800, 'engagement_rate': 0.90},
+        ]
+        r_ch = frankensight.analyze_hybrid(hy_gsc, ch_rows, hy_cfg)
+        assert r_ch['summary']['attribution_scope'] == 'ORGANIC_SEARCH_CHANNEL'
+        assert r_ch['findings'] and 'other search engines' in r_ch['findings'][0]['explanation']
+        assert any('other search engines' in w for w in r_ch['summary']['warnings'])
+        all_rows = [{'landing_page': '/a', 'sessions': 500, 'engagement_rate': 0.20}]
+        r_all = frankensight.analyze_hybrid(hy_gsc, all_rows, hy_cfg)
+        f_all = r_all['findings'][0]
+        assert f_all['attribution_scope'] == 'ALL_TRAFFIC' and f_all['observation_type'] == 'CROSS_SOURCE_OBSERVATION'
+        assert f_all['severity'] == 'MEDIUM' and 'not attributed to Google organic' in f_all['explanation'], \
+            "Cross-source comparison must be kept but not attributed to Google organic"
+        r_none = frankensight.analyze_hybrid(hy_gsc, sm_rows[1:], hy_cfg)
+        assert not r_none['findings'] and 'NO_IN_SCOPE_TRAFFIC' in _check_abstentions(r_none)
+        r_period = frankensight.analyze_hybrid(hy_gsc, all_rows, {'website_origin': 'https://example.com'})
+        assert not r_period['findings'] and 'PERIODS_UNVERIFIED' in _check_abstentions(r_period)
+        print(f"  Scopes: {r_sm['summary']['attribution_scope']}, {r_ch['summary']['attribution_scope']}, {r_all['summary']['attribution_scope']}")
+        print("[OK] Demo 21 passed - Hybrid attribution scope")
+        
+        # Demo 22: Regression - GA4 key event terminology
+        print("\n[DEMO 22] Regression: GA4 key events are not verified conversions")
+        print("-" * 80)
+        ga4_rows = [
+            {'landing_page': '/zero', 'sessions': 300, 'engagement_rate': 0.6, 'key_events': 0},
+            {'landing_page': '/norate', 'sessions': 300, 'engagement_rate': 0.6, 'key_events': 12},
+            {'landing_page': '/low', 'sessions': 300, 'engagement_rate': 0.6, 'key_events': 6, 'session_key_event_rate': 0.005},
+            {'landing_page': '/small', 'sessions': 50, 'engagement_rate': 0.6, 'key_events': 0},
+        ]
+        ga4_result = frankensight.analyze_records(ga4_rows, 'GA4')
+        by_page = {f['page']: f for f in ga4_result['findings']}
+        z = by_page['/zero']
+        assert z['analysis_mode'] == 'ZERO_KEY_EVENTS_SIGNAL' and z['signal_type'] == 'INVESTIGATION_SIGNAL'
+        assert 'not a verified conversion diagnosis' in z['explanation']
+        low = by_page['/low']
+        assert low['metrics']['session_key_event_rate'] == 0.005 and abs(low['metrics']['key_events_per_session'] - 0.02) < 1e-9
+        assert low['metrics']['key_events'] == 6
+        assert 'session key event rate' in low['explanation'] and 'conversion rate' not in low['explanation'].lower()
+        assert '/norate' not in by_page and '/small' not in by_page, "Rate must not be inferred from events per session"
+        ga4_reasons = _check_abstentions(ga4_result)
+        assert {'MISSING_SESSION_KEY_EVENT_RATE', 'BELOW_SESSION_GATE'} <= ga4_reasons
+        z_es = frankensight.analyze_records(ga4_rows[:1], 'GA4', {'output_language': 'es'})['findings'][0]
+        assert 'eventos clave' in z_es['explanation'] and 'no un diagnóstico verificado' in z_es['explanation']
+        r_gap = frankensight.analyze_hybrid(
+            [{'page': 'https://example.com/m', 'clicks': 10, 'impressions': 500, 'ctr': 0.02, 'position': 6.0}],
+            [{'landing_page': '/m', 'sessions': 200, 'engagement_rate': 0.8, 'key_events': 2, 'session_key_event_rate': 0.01}],
+            hy_cfg)
+        kg = [f for f in r_gap['findings'] if f['analysis_mode'] == 'ENGAGEMENT_CONVERSION_GAP'][0]
+        assert 'conversion rate' not in kg['rule'] + kg['explanation'] and 'session key event rate' in kg['rule']
+        print(f"  GA4 modes: { {p: f['analysis_mode'] for p, f in by_page.items()} }")
+        print(f"  Abstention reasons: {sorted(ga4_reasons)}")
+        print("[OK] Demo 22 passed - GA4 key event terminology")
+        
         print("\n" + "=" * 80)
         print("All demonstrations completed successfully")
         print("=" * 80)
@@ -2316,6 +2861,10 @@ consulta ejemplo,5,1200,0.42%,3.5
         print("  - Real-world outcomes remain UNVERIFIED")
         print("  - Structural checks are TESTED")
         print("  - Reasoning method: DETERMINISTIC only")
+        print("  - Wilson CTR test is approximate: impressions not independent, CTR depends")
+        print("    on position, heuristic thresholds, no multiple-comparison correction")
+        print("  - GA4 key events are not verified conversions")
+        print("  - Organic Search channel includes non-Google search engines")
         
         print("\nFuture Integration:")
         print("  - Autonomous agents can pass normalized records to analyze_records()")
