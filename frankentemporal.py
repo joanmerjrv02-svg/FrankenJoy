@@ -25,6 +25,18 @@ Mathematical methods:
     The two terms sum exactly to dC; the residual is reported as reconciliation.
     They are mathematical components, not demonstrated causes.
   - No statistical significance is claimed; thresholds are heuristics.
+  - Comparison basis is explicit: RAW_TOTALS (equal periods) or DAILY_NORMALIZED
+    (unequal periods). Finding direction, severity, thresholds, the quoted
+    decomposition and the explanation all use the same basis; raw totals are
+    reported alongside with their own direction.
+  - Periods must be chronological (REVERSED_PERIOD_ORDER blocks; never swapped).
+  - Metrics are validated per row (negative counts, clicks > impressions,
+    clicks with zero impressions, rates outside [0, 1], non-finite values,
+    position < 1 with impressions). Invalid values are excluded from
+    aggregation and reported as METRIC_VALIDATION abstentions with the original
+    value; other metrics of the row are kept. Key events per session may exceed 1.
+  - Query matching: normalize_query_variants=True (default, FrankenSight
+    normalization of case, accents, whitespace; same page only) or False (exact).
 
 Limitations: seasonality and weekday mix, GSC anonymized queries and row
 limits, preliminary recent data, GA4 sampling/thresholding, and attribution
@@ -53,6 +65,10 @@ TEMPORAL_DEFAULT_CONFIG = {
     'current_metadata': None,
     'website_origin': '',               # prefix for relative GA4 landing pages
     'interventions': [],                # [{'date': 'YYYY-MM-DD', 'label': str, 'page'?: str, 'query'?: str}]
+    # Query matching across and within periods (same key name as FrankenSight).
+    # True: case, accent and whitespace variants on the same page share one entity
+    # (FrankenSight._normalize_query_text). False: exact query text only.
+    'normalize_query_variants': True,
     # Heuristic thresholds (not universal standards)
     'volume_relative_threshold': 0.20,  # 20% change in comparison-basis volume
     'severity_high_relative': 0.50,
@@ -89,7 +105,13 @@ TEXT = {
         'change': "{entity}: {metric} {verb} from {prev} to {cur} ({delta}).",
         'rel': " Relative change ({basis}): {rel}.",
         'rel_undefined': " Relative change is not defined because the previous value is zero.",
-        'basis_RAW': 'raw totals, equal periods',
+        'basis_RAW_TOTALS': 'RAW_TOTALS, equal periods',
+        'same': 'did not change',
+        'change_daily': "{entity}: average daily {metric} {verb} from {prev} to {cur} ({delta}/day, {rel}; comparison basis DAILY_NORMALIZED, daily-normalized over {pd} vs {cd} days).",
+        'raw_totals': " Total {metric} {verb} from {prev} to {cur} ({delta}, {rel}; RAW_TOTALS).",
+        'diverge': " Raw totals and daily averages move in opposite directions because the periods have different lengths; the finding direction follows the daily-normalized basis.",
+        'basis_tag': " Comparison basis: {basis}.",
+        'units_RAW_TOTALS': 'clicks', 'units_DAILY_NORMALIZED': 'clicks/day',
         'basis_DAILY_NORMALIZED': 'daily-normalized, unequal periods',
         'basis_RATE': 'rate, not normalized by days',
         'pos_note': " Lower position values are better.",
@@ -102,7 +124,7 @@ TEXT = {
         'kes_note': " Key events per session can exceed 1 and is not a session conversion probability.",
         'ke_note': " Key events are configured GA4 events, not necessarily verified conversions.",
         'variant_note': " Related variants in the other period: {variants}.",
-        'decomp': " Click change decomposition: impression component {imp}, CTR component {ctr} (mathematical components, not demonstrated causes).",
+        'decomp': " Click change decomposition ({basis}, {units}): impression component {imp}, CTR component {ctr} (mathematical components, not demonstrated causes).",
         'intervention_note': " Intervention(s) dated in the comparison window: {labels}. ",
         'not_significance': 'No statistical significance is claimed.',
     },
@@ -116,7 +138,13 @@ TEXT = {
         'change': "{entity}: el valor de {metric} {verb} de {prev} a {cur} ({delta}).",
         'rel': " Cambio relativo ({basis}): {rel}.",
         'rel_undefined': " El cambio relativo no está definido porque el valor anterior es cero.",
-        'basis_RAW': 'totales brutos, periodos iguales',
+        'basis_RAW_TOTALS': 'RAW_TOTALS, periodos iguales',
+        'same': 'no cambió',
+        'change_daily': "{entity}: el promedio diario de {metric} {verb} de {prev} a {cur} ({delta}/día, {rel}; base de comparación DAILY_NORMALIZED, normalizado por día sobre {pd} frente a {cd} días).",
+        'raw_totals': " El total de {metric} {verb} de {prev} a {cur} ({delta}, {rel}; RAW_TOTALS).",
+        'diverge': " Los totales brutos y los promedios diarios se mueven en direcciones opuestas porque los periodos tienen duraciones distintas; la dirección del hallazgo sigue la base normalizada por día.",
+        'basis_tag': " Base de comparación: {basis}.",
+        'units_RAW_TOTALS': 'clics', 'units_DAILY_NORMALIZED': 'clics/día',
         'basis_DAILY_NORMALIZED': 'normalizado por día, periodos desiguales',
         'basis_RATE': 'tasa, no normalizada por días',
         'pos_note': " Los valores de posición más bajos son mejores.",
@@ -129,7 +157,7 @@ TEXT = {
         'kes_note': " Los eventos clave por sesión pueden superar 1 y no son una probabilidad de conversión por sesión.",
         'ke_note': " Los eventos clave son eventos configurados en GA4, no necesariamente conversiones verificadas.",
         'variant_note': " Variantes relacionadas en el otro periodo: {variants}.",
-        'decomp': " Descomposición del cambio de clics: componente de impresiones {imp}, componente de CTR {ctr} (componentes matemáticos, no causas demostradas).",
+        'decomp': " Descomposición del cambio de clics ({basis}, {units}): componente de impresiones {imp}, componente de CTR {ctr} (componentes matemáticos, no causas demostradas).",
         'intervention_note': " Intervención(es) fechada(s) en la ventana de comparación: {labels}. ",
         'not_significance': 'No se afirma significación estadística.',
     },
@@ -243,13 +271,16 @@ def position_change(prev, cur) -> Dict[str, Any]:
     out['status'] = 'COMPUTED'
     return out
 
-def decompose_clicks(c0, i0, c1, i1) -> Dict[str, Any]:
+def decompose_clicks(c0, i0, c1, i1, basis: str = 'RAW_TOTALS', units: str = 'clicks') -> Dict[str, Any]:
     """
     Symmetric (midpoint / two-factor Shapley) decomposition of click change.
     C = I * R with R = C / I. dC = dI * (R0 + R1) / 2 + dR * (I0 + I1) / 2 exactly.
+    Raw totals (units 'clicks') and daily averages (units 'clicks/day') are
+    decomposed independently; each reconciles against its own observed change.
     """
     base = {'method': 'SYMMETRIC_MIDPOINT_SHAPLEY',
             'formula': 'dC = dI*(R0+R1)/2 + dR*(I0+I1)/2',
+            'comparison_basis': basis, 'units': units,
             'interpretation': 'MATHEMATICAL_COMPONENTS_NOT_CAUSES'}
     if not all(_is_num(v) for v in (c0, i0, c1, i1)):
         return {**base, 'status': 'UNAVAILABLE_MISSING_METRIC'}
@@ -267,6 +298,20 @@ def decompose_clicks(c0, i0, c1, i1) -> Dict[str, Any]:
             'ctr_contribution': ctr_part, 'components_sum': imp_part + ctr_part,
             'reconciliation_residual': residual,
             'reconciled': abs(residual) <= 1e-9 * max(1.0, abs(observed))}
+
+
+def decompose_with_daily(c0, i0, c1, i1, days: Optional[Tuple[int, int]] = None) -> Dict[str, Any]:
+    """Raw-total decomposition plus an independent daily-normalized one when days differ."""
+    dec = decompose_clicks(c0, i0, c1, i1)
+    if days and dec['status'] == 'COMPUTED':
+        pd_, cd_ = days
+        dec['daily_normalized'] = decompose_clicks(c0 / pd_, i0 / pd_, c1 / cd_, i1 / cd_,
+                                                   'DAILY_NORMALIZED', 'clicks/day')
+    return dec
+
+
+def _signed(value) -> str:
+    return ('+' if _is_num(value) and value >= 0 else '') + _fmt(value)
 
 
 def _clean(obj):
@@ -306,8 +351,8 @@ WARN = {
                        "Un periodo declarado no es válido (se esperan fechas ISO con inicio <= fin)."),
     'OVERLAPPING_PERIODS': ("Previous and current periods overlap; comparison suppressed.",
                             "Los periodos anterior y actual se solapan; comparación suprimida."),
-    'PERIOD_ORDER_REVERSED': ("The current period starts before the previous period.",
-                              "El periodo actual empieza antes que el periodo anterior."),
+    'REVERSED_PERIOD_ORDER': ("The declared current period starts before the previous period; periods are not swapped and the comparison is suppressed.",
+                              "El periodo actual declarado empieza antes que el anterior; no se intercambian y la comparación se suprime."),
     'UNEQUAL_PERIODS': ("Periods have different durations; volumes are compared per day, rates and positions are not normalized.",
                         "Los periodos tienen duraciones distintas; los volúmenes se comparan por día, las tasas y posiciones no se normalizan."),
     'WEEKDAY_MIX_DIFFERS': ("Periods contain a different mix of weekdays; weekly seasonality may affect the comparison.",
@@ -329,8 +374,8 @@ WARN = {
     'POSSIBLE_ROW_LIMIT': ("Row count equals a common export limit; the export may be truncated.",
                            "El número de filas coincide con un límite de exportación; la exportación puede estar truncada."),
     'ROWS_REJECTED': ("Some CSV rows were rejected during ingestion.", "Algunas filas del CSV fueron rechazadas durante la carga."),
-    'RATE_OUT_OF_RANGE': ("Rate values outside [0, 1] were treated as unknown.",
-                          "Los valores de tasa fuera de [0, 1] se trataron como desconocidos."),
+    'INVALID_METRICS': ("Invalid or inconsistent metric values were excluded from aggregation; see METRIC_VALIDATION abstentions for original values.",
+                        "Se excluyeron de la agregación valores de métricas no válidos o incoherentes; ver abstenciones METRIC_VALIDATION con los valores originales."),
     'INVALID_INTERVENTION': ("An intervention entry has an invalid date and was ignored.",
                              "Una intervención tiene una fecha no válida y se ignoró."),
 }
@@ -350,6 +395,10 @@ LIMITS = {
                              "Los días más recientes de GSC pueden ser preliminares e incompletos."),
     'GSC_AVERAGE_POSITION': ("Average position is an impression-weighted aggregate and hides distribution changes.",
                              "La posición media es un agregado ponderado por impresiones y oculta cambios de distribución."),
+    'ACCENT_INSENSITIVE_MATCHING': ("Query matching ignores case, accents and repeated whitespace (FrankenSight normalization), so distinct words such as 'año' and 'ano' can merge. Set normalize_query_variants=False for exact matching.",
+                                    "La coincidencia de consultas ignora mayúsculas, acentos y espacios repetidos (normalización de FrankenSight), por lo que palabras distintas como 'año' y 'ano' pueden unirse. Use normalize_query_variants=False para coincidencia exacta."),
+    'INVALID_METRIC_ATTRIBUTION': ("When clicks exceed impressions the clicks value is treated as the invalid field; which field is wrong cannot be determined from the export.",
+                                   "Cuando los clics superan las impresiones se trata el valor de clics como inválido; el archivo no permite saber cuál campo es erróneo."),
     'GA4_THRESHOLDING_SAMPLING': ("GA4 reports may apply thresholding, sampling or consent modeling.",
                                   "Los informes de GA4 pueden aplicar umbrales, muestreo o modelado de consentimiento."),
     'GA4_KEY_EVENTS': ("Key events are configured events, not verified conversions; key events per session is not a conversion probability.",
@@ -432,19 +481,28 @@ class FrankenTemporal:
         info['overlap_days'] = max(0, (min(pe, ce) - max(ps, cs)).days + 1)
         info['overlapping'] = info['overlap_days'] > 0
         info['equal_duration'] = pd_ == cd_
-        info['volume_basis'] = 'RAW' if pd_ == cd_ else 'DAILY_NORMALIZED'
+        info['volume_basis'] = 'RAW_TOTALS' if pd_ == cd_ else 'DAILY_NORMALIZED'
         info['weekday_mix_equal'] = info['previous']['weekday_counts'] == info['current']['weekday_counts']
-        info['gap_days_between_periods'] = None if info['overlapping'] else (cs - pe).days - 1
+        info['reversed_order'] = cs < ps
+        info['gap_days_between_periods'] = (None if info['overlapping'] or info['reversed_order']
+                                            else (cs - pe).days - 1)
         start_shift = (cs - ps).days
-        info['comparison_type'] = ('YEAR_OVER_YEAR' if 364 <= start_shift <= 366 else
+        info['comparison_type'] = (None if info['reversed_order'] else
+                                   'YEAR_OVER_YEAR' if 364 <= start_shift <= 366 else
                                    'CONSECUTIVE' if info['gap_days_between_periods'] == 0 else 'NON_ADJACENT')
         info['status'] = 'VALID'
         if info['overlapping']:
             info['status'] = 'OVERLAPPING'
             ctx['blocking'].append(('OVERLAPPING_PERIODS', {'overlap_days': info['overlap_days']}, 'non-overlapping periods'))
             self._warn(ctx, 'OVERLAPPING_PERIODS', overlap_days=info['overlap_days'])
-        if cs < ps:
-            self._warn(ctx, 'PERIOD_ORDER_REVERSED', previous_start=ps.isoformat(), current_start=cs.isoformat())
+        if info['reversed_order']:
+            # Declared order is kept as supplied; periods are never swapped silently.
+            info['status'] = 'REVERSED_ORDER'
+            evidence = {'previous': info['previous'], 'current': info['current']}
+            ctx['blocking'].append(('REVERSED_PERIOD_ORDER', evidence, 'current period starts after the previous period starts'))
+            self._warn(ctx, 'REVERSED_PERIOD_ORDER', previous_start=ps.isoformat(), current_start=cs.isoformat())
+            ctx['days'] = (pd_, cd_)
+            return info
         if not info['equal_duration']:
             self._warn(ctx, 'UNEQUAL_PERIODS', previous_days=pd_, current_days=cd_)
         if not info['weekday_mix_equal']:
@@ -506,15 +564,65 @@ class FrankenTemporal:
                         'principle': PRINCIPLE[ctx['lang']]})
         return out
 
-    def _metric(self, ctx, row, key):
-        """Valid observed value or None (unknown). Rates must lie in [0, 1]."""
-        value = row.get(key)
-        if not _is_num(value) or value < 0:
-            return None
-        if key in ('ctr', 'engagement_rate', 'session_key_event_rate') and value > 1:
-            ctx['rate_out_of_range'] += 1
-            return None
-        return value
+    COUNT_KEYS = ('clicks', 'impressions', 'sessions', 'engaged_sessions', 'key_events')
+    RATE_KEYS = ('ctr', 'engagement_rate', 'session_key_event_rate')
+
+    def _invalid(self, ctx, period, index, rec, metric, code, requirement, related=None):
+        """Record an invalid value with its original form; the value is excluded, never clamped."""
+        raw = rec.get(metric)
+        ctx['invalid_count'] += 1
+        self._abstain(ctx, 'METRIC_VALIDATION', code,
+                      {'period': period, 'row_index': index, 'metric': metric,
+                       'original_value': raw if _is_num(raw) else None, 'original_value_repr': repr(raw),
+                       'related_values': related or {}},
+                      requirement, query=rec.get('query'), page=rec.get('page') or rec.get('landing_page'))
+
+    def _validate_row(self, ctx, period, index, rec, keys):
+        """
+        Per-metric validation. Missing (None / empty) stays None without an abstention;
+        an observed zero is valid. Invalid values become None for aggregation and are
+        listed in 'invalid'. Other metrics of the same row are kept.
+        """
+        vals, invalid = {}, []
+        for key in keys:
+            raw = rec.get(key)
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                vals[key] = None
+                continue
+            code = None
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                code, req = 'NON_NUMERIC', 'numeric value'
+            elif not math.isfinite(raw):
+                code, req = 'NON_FINITE', 'finite numeric value'
+            elif key in self.COUNT_KEYS and raw < 0:
+                code, req = 'NEGATIVE_COUNT', f'{key} >= 0'
+            elif key in self.RATE_KEYS and not 0 <= raw <= 1:
+                code, req = ('CTR_OUT_OF_RANGE' if key == 'ctr' else 'RATE_OUT_OF_RANGE'), f'0 <= {key} <= 1'
+            if code:
+                self._invalid(ctx, period, index, rec, key, code, req)
+                vals[key], invalid = None, invalid + [key]
+            else:
+                vals[key] = raw
+        c, i, p = vals.get('clicks'), vals.get('impressions'), vals.get('position')
+        if c is not None and i is not None and c > i:
+            code = 'POSITIVE_CLICKS_ZERO_IMPRESSIONS' if i == 0 else 'CLICKS_EXCEED_IMPRESSIONS'
+            self._invalid(ctx, period, index, rec, 'clicks', code, 'clicks <= impressions', {'impressions': i})
+            vals['clicks'], invalid = None, invalid + ['clicks']
+        if p is not None and i is not None and i > 0 and p < 1:
+            self._invalid(ctx, period, index, rec, 'position', 'INVALID_POSITION',
+                          'position >= 1 when impressions > 0', {'impressions': i})
+            vals['position'], invalid = None, invalid + ['position']
+        e, s = vals.get('engaged_sessions'), vals.get('sessions')
+        if e is not None and s is not None and e > s:
+            self._invalid(ctx, period, index, rec, 'engaged_sessions', 'ENGAGED_EXCEEDS_SESSIONS',
+                          'engaged_sessions <= sessions', {'sessions': s})
+            vals['engaged_sessions'], invalid = None, invalid + ['engaged_sessions']
+        vals['_invalid'] = invalid
+        return vals
+
+    @staticmethod
+    def _invalid_metrics(rows):
+        return sorted({k for r in rows for k in r['_invalid']})
 
     @staticmethod
     def _strict_sum(values):
@@ -528,38 +636,56 @@ class FrankenTemporal:
         total = sum(r[weight] for r in rows)
         return sum(r[metric] * r[weight] for r in rows) / total if total > 0 else None
 
-    def _build_gsc(self, ctx, records):
+    def _query_key(self, ctx, query):
+        """Match key: FrankenSight normalization (case/accents/whitespace) or exact text."""
+        if not query:
+            return None
+        return self.fs._normalize_query_text(query) if ctx['cfg'].get('normalize_query_variants') else query
+
+    def _build_gsc(self, ctx, records, period):
         ents, skipped = {}, 0
-        for rec in records:
+        for index, rec in enumerate(records):
             q, p = rec.get('query'), rec.get('page')
             q = q.strip() if isinstance(q, str) and q.strip() else None
             p = p.strip() if isinstance(p, str) and p.strip() else None
             if not q and not p:
                 skipped += 1
                 continue
-            key = (q, self.fs._normalize_url(p) if p else None)   # exact query + same resource
-            ent = ents.setdefault(key, {'query': q, 'page': key[1], 'page_variants': [], 'rows': []})
+            # Variants merge only on the same resource; distinct pages stay separate.
+            key = (self._query_key(ctx, q), self.fs._normalize_url(p) if p else None)
+            ent = ents.setdefault(key, {'match_query': key[0], 'page': key[1], 'page_variants': [],
+                                        'query_occurrences': [], 'rows': []})
             if p and p not in ent['page_variants']:
                 ent['page_variants'].append(p)
-            ent['rows'].append({k: self._metric(ctx, rec, k) for k in ('clicks', 'impressions', 'position')})
+            if q:
+                ent['query_occurrences'].append(q)
+            ent['rows'].append(self._validate_row(ctx, period, index, rec, ('clicks', 'impressions', 'position', 'ctr')))
         for ent in ents.values():
             rows = ent.pop('rows')
+            occurrences = ent.pop('query_occurrences')
+            # Deterministic representative: most frequent original form, ties -> first seen.
+            ent['query'] = self.fs._most_common_first(occurrences)
+            ent['query_variants'] = list(dict.fromkeys(occurrences))
             clicks = self._strict_sum([r['clicks'] for r in rows])
             impressions = self._strict_sum([r['impressions'] for r in rows])
             ent['row_count'] = len(rows)
             ent['metrics'] = {'clicks': clicks, 'impressions': impressions,
                               'ctr': clicks / impressions if clicks is not None and impressions else None,
-                              'position': self._weighted(rows, 'position', 'impressions')}
+                              'position': self._weighted(rows, 'position', 'impressions'),
+                              'invalid_metrics': self._invalid_metrics(rows)}
         dims = sorted({'query' for k in ents if k[0]} | {'page' for k in ents if k[1]})
-        return ents, {'dimensions': dims, 'records': len(records), 'skipped_without_entity': skipped}
+        return ents, {'dimensions': dims, 'records': len(records), 'skipped_without_entity': skipped,
+                      'rows_assigned_to_entities': sum(e['row_count'] for e in ents.values()),
+                      'query_matching': 'NORMALIZED_CASE_ACCENT_WHITESPACE'
+                      if ctx['cfg'].get('normalize_query_variants') else 'EXACT'}
 
-    def _build_ga4(self, ctx, records):
+    def _build_ga4(self, ctx, records, period):
         """Entities keyed by (landing page, traffic segment); segments are never merged."""
         has_sm = any(r.get('source_medium') or (r.get('source') and r.get('medium')) for r in records)
         scope = 'SOURCE_MEDIUM' if has_sm else 'CHANNEL' if any(r.get('channel') for r in records) else 'ALL_TRAFFIC'
         origin = (ctx['cfg'].get('website_origin') or '').rstrip('/')
         ents, skipped = {}, 0
-        for rec in records:
+        for index, rec in enumerate(records):
             lp = rec.get('landing_page')
             lp = lp.strip() if isinstance(lp, str) and lp.strip() else None
             if not lp:
@@ -580,8 +706,8 @@ class FrankenTemporal:
                                         'page_variants': [], 'rows': []})
             if lp not in ent['page_variants']:
                 ent['page_variants'].append(lp)
-            ent['rows'].append({k: self._metric(ctx, rec, k) for k in
-                                ('sessions', 'engaged_sessions', 'engagement_rate', 'key_events', 'session_key_event_rate')})
+            ent['rows'].append(self._validate_row(ctx, period, index, rec, (
+                'sessions', 'engaged_sessions', 'engagement_rate', 'key_events', 'session_key_event_rate')))
         for ent in ents.values():
             rows = ent.pop('rows')
             sessions = self._strict_sum([r['sessions'] for r in rows])
@@ -593,13 +719,16 @@ class FrankenTemporal:
                 er = self._weighted(rows, 'engagement_rate', 'sessions')
                 basis = 'SESSION_WEIGHTED' if er is not None else None
             ent['row_count'] = len(rows)
-            ent['session_key_event_rate_supplied'] = any(r['session_key_event_rate'] is not None for r in rows)
+            ent['session_key_event_rate_supplied'] = any(r['session_key_event_rate'] is not None
+                                                         or 'session_key_event_rate' in r['_invalid'] for r in rows)
             ent['metrics'] = {'sessions': sessions, 'engagement_rate': er, 'engagement_rate_basis': basis,
                               'key_events': key_events,
                               'key_events_per_session': key_events / sessions if key_events is not None and sessions else None,
-                              'session_key_event_rate': self._weighted(rows, 'session_key_event_rate', 'sessions')}
+                              'session_key_event_rate': self._weighted(rows, 'session_key_event_rate', 'sessions'),
+                              'invalid_metrics': self._invalid_metrics(rows)}
         return ents, {'dimensions': ['landing_page', scope], 'attribution_scope': scope,
-                      'records': len(records), 'skipped_without_entity': skipped}
+                      'records': len(records), 'skipped_without_entity': skipped,
+                      'rows_assigned_to_entities': sum(e['row_count'] for e in ents.values())}
 
     def _label(self, ctx, ent) -> str:
         es = ctx['lang'] == 'es'
@@ -634,6 +763,22 @@ class FrankenTemporal:
                                   prev=prev, cur=cur, delta=delta)
         if kind == 'position':
             return text + t['pos_note']
+        if kind == 'volume' and ctx['basis'] == 'DAILY_NORMALIZED' and 'daily_normalized' in change:
+            # Direction (verb) comes from the daily basis; raw totals get their own verb.
+            dn, (pd_, cd_) = change['daily_normalized'], ctx['days']
+            name = t['metric'][metric]
+            text = t['change_daily'].format(entity=self._label(ctx, ent), metric=name, verb=t[verb],
+                                            prev=_fmt(dn['previous']), cur=_fmt(dn['current']),
+                                            delta=_signed(dn['absolute_change']), rel=_fmt_rel(dn), pd=pd_, cd=cd_)
+            raw_verb = self._direction(change['absolute_change'])
+            text += t['raw_totals'].format(metric=name, verb=t[raw_verb], prev=_fmt(change['previous']),
+                                           cur=_fmt(change['current']), delta=_signed(change['absolute_change']),
+                                           rel=_fmt_rel(change))
+            if dn['status'] == 'UNDEFINED_PREVIOUS_ZERO':
+                text += t['rel_undefined']
+            if raw_verb != 'same' and raw_verb != verb:
+                text += t['diverge']
+            return text
         if kind == 'volume':
             rel, status = self._basis_rel(ctx, change)
             if status == 'UNDEFINED_PREVIOUS_ZERO':
@@ -642,14 +787,34 @@ class FrankenTemporal:
                 return text + t['rel'].format(basis=t['basis_' + ctx['basis']], rel=f"{rel * 100:+.1f}%")
         return text
 
-    def _volume_signal(self, ctx, rule, ent, metric, change, min_count):
+    @staticmethod
+    def _direction(delta):
+        return 'up' if delta > 0 else 'down' if delta < 0 else 'same'
+
+    def _basis_evidence(self, ctx, change, rel, status):
+        """Evidence for a volume finding; both bases are reported, the basis used is explicit."""
+        dn = change.get('daily_normalized')
+        raw_dir = self._direction(change['absolute_change'])
+        daily_dir = self._direction(dn['absolute_change']) if dn else None
+        return {'comparison_basis': ctx['basis'], 'comparison_basis_relative_change': rel, 'relative_status': status,
+                'raw_totals': {'absolute_change': change['absolute_change'],
+                               'relative_change': change['relative_change'], 'direction': raw_dir},
+                'daily_normalized': ({'absolute_change_per_day': dn['absolute_change'],
+                                      'relative_change': dn['relative_change'], 'direction': daily_dir} if dn else None),
+                'directions_diverge': bool(dn) and 'same' not in (raw_dir, daily_dir) and raw_dir != daily_dir,
+                'evidence_gate_basis': 'RAW_OBSERVED_COUNTS'}
+
+    def _volume_signal(self, ctx, rule, ent, metric, change, min_count, P=None, C=None):
         """(direction, relative, status) when the volume change passes threshold and evidence gates."""
         if ctx['basis'] is None:
             return None   # recorded once as a global PERIODS_UNDECLARED abstention
         if change['status'] == 'UNKNOWN_MISSING_VALUE':
-            self._abstain_ent(ctx, rule, 'MISSING_METRIC', ent,
-                              {'previous': change['previous'], 'current': change['current']},
-                              [metric + ' observed in both periods'])
+            invalid = [side for side, m in (('previous', P), ('current', C))
+                       if m and metric in m.get('invalid_metrics', [])]
+            self._abstain_ent(ctx, rule, 'INVALID_METRIC' if invalid else 'MISSING_METRIC', ent,
+                              {'previous': change['previous'], 'current': change['current'],
+                               'invalid_in_periods': invalid},
+                              [metric + ' validly observed in both periods'])
             return None
         rel, status = self._basis_rel(ctx, change)
         if status == 'UNDEFINED_PREVIOUS_ZERO':
@@ -678,7 +843,7 @@ class FrankenTemporal:
         related = [iv for iv in ctx['interventions']
                    if iv['location'] in ('WITHIN_PREVIOUS', 'BETWEEN_PERIODS', 'WITHIN_CURRENT')
                    and (not iv['page'] or iv['page'] == ent.get('page'))
-                   and (not iv['query'] or iv['query'] == ent.get('query'))]
+                   and (not iv['query'] or self._query_key(ctx, iv['query']) == ent.get('match_query'))]
         if related:
             explanation += TEXT[lang]['intervention_note'].format(
                 labels=', '.join(f"{iv['label']} ({iv['date']}, {iv['location']})" for iv in related)) + PRINCIPLE[lang]
@@ -690,6 +855,7 @@ class FrankenTemporal:
             'query': ent.get('query'),
             'page': ent.get('page'),
             'page_variants': ent.get('page_variants'),
+            'query_variants': ent.get('query_variants_by_period'),
             'severity': severity,
             'comparison_basis': ctx['basis'],
             'metrics': {'previous': prev_m, 'current': cur_m},
@@ -698,7 +864,8 @@ class FrankenTemporal:
             'possible_causes': [{'hypothesis': c, 'status': 'HYPOTHESIS'} for c in CAUSES[family][idx]],
             'possible_causes_status': 'HYPOTHESES_NOT_VERIFIED',
             'recommendations': list(RECS[rec_key][idx]),
-            'evidence': {**evidence, 'thresholds': thresholds, 'statistical_significance': 'NOT_ASSESSED'},
+            'evidence': {**evidence, 'thresholds': {**thresholds, 'volume_thresholds_applied_to': ctx['basis']},
+                         'statistical_significance': 'NOT_ASSESSED'},
             'temporal_context': {'interventions': related, 'causal_claim': False, 'principle': PRINCIPLE[lang]},
             'verification_status': 'UNVERIFIED',
         }
@@ -717,6 +884,13 @@ class FrankenTemporal:
                 if o.get('query') and self.fs._normalize_query_text(o['query']) == norm
                 and (o['query'], o['page']) != (ent['query'], ent['page'])]
 
+    def _decomp_text(self, ctx, ch) -> str:
+        t, basis = TEXT[ctx['lang']], ch['click_decomposition_basis_used']
+        dec = ch['click_decomposition']
+        used = dec['daily_normalized'] if basis == 'DAILY_NORMALIZED' else dec
+        return t['decomp'].format(basis=basis, units=t['units_' + basis],
+                                  imp=f"{used['impression_contribution']:+.2f}", ctr=f"{used['ctr_contribution']:+.2f}")
+
     def _analyze_gsc_pair(self, ctx, ent, P, C):
         cfg, t = ctx['cfg'], TEXT[ctx['lang']]
         pd_, cd_ = ctx['days'] if ctx['basis'] == 'DAILY_NORMALIZED' else (None, None)
@@ -724,40 +898,42 @@ class FrankenTemporal:
               'impressions': volume_change(P['impressions'], C['impressions'], pd_, cd_),
               'ctr': rate_change(P['ctr'], C['ctr']),
               'position': position_change(P['position'], C['position'])}
-        dec = decompose_clicks(P['clicks'], P['impressions'], C['clicks'], C['impressions'])
-        if pd_ and dec['status'] == 'COMPUTED':
-            dec['daily_normalized'] = decompose_clicks(P['clicks'] / pd_, P['impressions'] / pd_,
-                                                       C['clicks'] / cd_, C['impressions'] / cd_)
+        dec = decompose_with_daily(P['clicks'], P['impressions'], C['clicks'], C['impressions'],
+                                   (pd_, cd_) if pd_ else None)
         ctx['decompositions'].append(dec)
         ch['click_decomposition'] = dec
+        # The decomposition quoted in explanations always matches the finding's basis.
+        ch['click_decomposition_basis_used'] = ('DAILY_NORMALIZED' if pd_ and 'daily_normalized' in dec
+                                                else 'RAW_TOTALS')
         vol_thr = cfg['volume_relative_threshold']
 
         # 1-2. Click and impression growth / decline
-        sig_c = self._volume_signal(ctx, 'CLICK_CHANGE', ent, 'clicks', ch['clicks'], cfg['min_clicks'])
+        sig_c = self._volume_signal(ctx, 'CLICK_CHANGE', ent, 'clicks', ch['clicks'], cfg['min_clicks'], P, C)
         if sig_c:
             d, rel, status = sig_c
             expl = self._explain(ctx, ent, 'clicks', ch['clicks'], d, 'volume')
             if dec['status'] == 'COMPUTED':
-                expl += t['decomp'].format(imp=f"{dec['impression_contribution']:+.2f}",
-                                           ctr=f"{dec['ctr_contribution']:+.2f}")
+                expl += self._decomp_text(ctx, ch)
             else:
                 self._abstain_ent(ctx, 'CLICK_DECOMPOSITION', dec['status'], ent,
                                   {'previous': {'clicks': P['clicks'], 'impressions': P['impressions']},
                                    'current': {'clicks': C['clicks'], 'impressions': C['impressions']}},
-                                  ['clicks and impressions observed in both periods', 'impressions > 0 in both periods'])
+                                  ['clicks and impressions validly observed in both periods', 'impressions > 0 in both periods'])
             self._finding(ctx, 'CLICK_GROWTH' if d == 'up' else 'CLICK_DECLINE', 'volume_' + d,
                           'up' if d == 'up' else 'gsc_down', self._severity(ctx, d, rel), ent, P, C,
-                          {'clicks': ch['clicks'], 'click_decomposition': dec}, expl,
-                          {'comparison_basis_relative_change': rel, 'relative_status': status},
+                          {'clicks': ch['clicks'], 'click_decomposition': dec,
+                           'click_decomposition_basis_used': ch['click_decomposition_basis_used']}, expl,
+                          self._basis_evidence(ctx, ch['clicks'], rel, status),
                           {'volume_relative_threshold': vol_thr, 'min_clicks': cfg['min_clicks']})
-        sig_i = self._volume_signal(ctx, 'IMPRESSION_CHANGE', ent, 'impressions', ch['impressions'], cfg['min_impressions'])
+        sig_i = self._volume_signal(ctx, 'IMPRESSION_CHANGE', ent, 'impressions', ch['impressions'],
+                                    cfg['min_impressions'], P, C)
         if sig_i:
             d, rel, status = sig_i
             self._finding(ctx, 'IMPRESSION_GROWTH' if d == 'up' else 'IMPRESSION_DECLINE', 'volume_' + d,
                           'up' if d == 'up' else 'gsc_down', self._severity(ctx, d, rel), ent, P, C,
                           {'impressions': ch['impressions']},
                           self._explain(ctx, ent, 'impressions', ch['impressions'], d, 'volume'),
-                          {'comparison_basis_relative_change': rel, 'relative_status': status},
+                          self._basis_evidence(ctx, ch['impressions'], rel, status),
                           {'volume_relative_threshold': vol_thr, 'min_impressions': cfg['min_impressions']})
         self._analyze_gsc_rates(ctx, ent, P, C, ch, sig_c)
 
@@ -792,7 +968,8 @@ class FrankenTemporal:
         p = ch['position']
         if p['status'] == 'UNKNOWN_MISSING_VALUE':
             if (P['position'] is None) != (C['position'] is None):
-                self._abstain_ent(ctx, 'POSITION_CHANGE', 'MISSING_METRIC', ent,
+                pos_invalid = 'position' in P['invalid_metrics'] + C['invalid_metrics']
+                self._abstain_ent(ctx, 'POSITION_CHANGE', 'INVALID_METRIC' if pos_invalid else 'MISSING_METRIC', ent,
                                   {'previous_position': P['position'], 'current_position': C['position']},
                                   ['position and impressions observed in both periods'])
         elif abs(p['absolute_change']) >= cfg['position_change_threshold']:
@@ -830,8 +1007,9 @@ class FrankenTemporal:
                 elif crel < cfg['disproportion_ratio'] * irel:
                     expl = t['disproportion'].format(entity=self._label(ctx, ent), imp_rel=f"{irel * 100:+.1f}%",
                                                      clk_rel=f"{crel * 100:+.1f}%", ratio=f"{cfg['disproportion_ratio'] * 100:.0f}%")
+                    expl += t['basis_tag'].format(basis=ctx['basis'])
                     if dec['status'] == 'COMPUTED':
-                        expl += t['decomp'].format(imp=f"{dec['impression_contribution']:+.2f}", ctr=f"{dec['ctr_contribution']:+.2f}")
+                        expl += self._decomp_text(ctx, ch)
                     self._finding(ctx, 'IMPRESSIONS_WITHOUT_PROPORTIONAL_CLICKS', 'disproportion', 'ctr', 'MEDIUM', ent, P, C,
                                   {'impressions': ch['impressions'], 'clicks': ch['clicks'], 'ctr': ch['ctr'],
                                    'click_decomposition': dec}, expl, evidence, thresholds)
@@ -853,8 +1031,9 @@ class FrankenTemporal:
                            'click_decomposition': dec},
                           t['stable_pos_decline'].format(entity=self._label(ctx, ent), clk_rel=clk_rel,
                                                          pos_delta=f"{p['absolute_change']:+.2f}",
-                                                         tol=cfg['stable_position_tolerance']),
-                          {'comparison_basis_relative_change': rel},
+                                                         tol=cfg['stable_position_tolerance'])
+                          + t['basis_tag'].format(basis=ctx['basis']),
+                          self._basis_evidence(ctx, ch['clicks'], rel, sig_c[2]),
                           {'volume_relative_threshold': vol_thr, 'stable_position_tolerance': cfg['stable_position_tolerance']})
         # 8. Potential ranking-related traffic loss
         elif (p['improvement'] <= -cfg['position_change_threshold']
@@ -863,8 +1042,9 @@ class FrankenTemporal:
                           'HIGH' if rel is not None and rel <= -cfg['severity_high_relative'] else 'MEDIUM', ent, P, C,
                           {'clicks': ch['clicks'], 'position': p, 'impressions': ch['impressions'], 'click_decomposition': dec},
                           t['ranking_loss'].format(entity=self._label(ctx, ent), clk_rel=clk_rel,
-                                                   prev_pos=_fmt(p['previous']), cur_pos=_fmt(p['current'])),
-                          {'comparison_basis_relative_change': rel, 'signal_type': 'POTENTIAL_NOT_CONFIRMED'},
+                                                   prev_pos=_fmt(p['previous']), cur_pos=_fmt(p['current']))
+                          + t['basis_tag'].format(basis=ctx['basis']),
+                          {**self._basis_evidence(ctx, ch['clicks'], rel, sig_c[2]), 'signal_type': 'POTENTIAL_NOT_CONFIRMED'},
                           {'volume_relative_threshold': vol_thr, 'position_change_threshold': cfg['position_change_threshold'],
                            'min_impressions_previous': cfg['min_impressions']})
 
@@ -883,19 +1063,20 @@ class FrankenTemporal:
         gate_ev = {'previous_sessions': P['sessions'], 'current_sessions': C['sessions']}
         gate_req = {'min_sessions_in_both_periods': min_s}
 
-        sig_s = self._volume_signal(ctx, 'SESSIONS_CHANGE', ent, 'sessions', ch['sessions'], min_s)
+        sig_s = self._volume_signal(ctx, 'SESSIONS_CHANGE', ent, 'sessions', ch['sessions'], min_s, P, C)
         if sig_s:
             d, rel, status = sig_s
             self._finding(ctx, 'SESSIONS_GROWTH' if d == 'up' else 'SESSIONS_DECLINE', 'volume_' + d,
                           'up' if d == 'up' else 'ga4', self._severity(ctx, d, rel), ent, P, C,
                           {'sessions': ch['sessions']}, self._explain(ctx, ent, 'sessions', ch['sessions'], d, 'volume'),
-                          {'comparison_basis_relative_change': rel, 'relative_status': status},
+                          self._basis_evidence(ctx, ch['sessions'], rel, status),
                           {'volume_relative_threshold': vol_thr, 'min_sessions': min_s})
         e = ch['engagement_rate']
         e_thr = cfg['engagement_pp_threshold']
         if e['status'] == 'UNKNOWN_MISSING_VALUE':
             if (P['engagement_rate'] is None) != (C['engagement_rate'] is None):
-                self._abstain_ent(ctx, 'ENGAGEMENT_RATE_CHANGE', 'MISSING_METRIC', ent,
+                eng_invalid = {'engagement_rate', 'engaged_sessions'} & set(P['invalid_metrics'] + C['invalid_metrics'])
+                self._abstain_ent(ctx, 'ENGAGEMENT_RATE_CHANGE', 'INVALID_METRIC' if eng_invalid else 'MISSING_METRIC', ent,
                                   {'previous': P['engagement_rate'], 'current': C['engagement_rate']},
                                   ['engagement_rate or engaged_sessions observed in both periods'])
         elif abs(e['percentage_point_change']) >= e_thr:
@@ -915,21 +1096,23 @@ class FrankenTemporal:
                               {'sessions': ch['sessions'], 'engagement_rate': e},
                               t['growth_eng_decline'].format(entity=self._label(ctx, ent), ses_rel=_fmt_rel(
                                   ch['sessions'].get('daily_normalized', ch['sessions'])),
-                                  pp=f"{e['percentage_point_change']:+.2f}"),
-                              {'sessions_relative_change': sig_s[1]},
+                                  pp=f"{e['percentage_point_change']:+.2f}") + t['basis_tag'].format(basis=ctx['basis']),
+                              {'sessions_relative_change': sig_s[1],
+                               'sessions_basis': self._basis_evidence(ctx, ch['sessions'], sig_s[1], sig_s[2])},
                               {'volume_relative_threshold': vol_thr, 'engagement_pp_threshold': e_thr, **gate_req})
         self._analyze_ga4_key_events(ctx, ent, prev_ent, P, C, ch, gate_ok, gate_ev, gate_req)
 
     def _analyze_ga4_key_events(self, ctx, ent, prev_ent, P, C, ch, gate_ok, gate_ev, gate_req):
         cfg, t = ctx['cfg'], TEXT[ctx['lang']]
-        sig_k = self._volume_signal(ctx, 'KEY_EVENTS_CHANGE', ent, 'key_events', ch['key_events'], cfg['min_key_events'])
+        sig_k = self._volume_signal(ctx, 'KEY_EVENTS_CHANGE', ent, 'key_events', ch['key_events'],
+                                    cfg['min_key_events'], P, C)
         if sig_k:
             d, rel, status = sig_k
             self._finding(ctx, 'KEY_EVENTS_INCREASE' if d == 'up' else 'KEY_EVENTS_DECREASE', 'ke_' + d, 'ga4',
                           self._severity(ctx, d, rel), ent, P, C, {'key_events': ch['key_events']},
                           self._explain(ctx, ent, 'key_events', ch['key_events'], 'up' if d == 'up' else 'down', 'volume')
                           + t['ke_note'],
-                          {'comparison_basis_relative_change': rel, 'relative_status': status, 'metric_type': 'KEY_EVENT_COUNT'},
+                          {**self._basis_evidence(ctx, ch['key_events'], rel, status), 'metric_type': 'KEY_EVENT_COUNT'},
                           {'volume_relative_threshold': cfg['volume_relative_threshold'], 'min_key_events': cfg['min_key_events']})
         k = ch['key_events_per_session']
         k_thr = cfg['key_events_per_session_relative_threshold']
@@ -1004,11 +1187,15 @@ class FrankenTemporal:
                 expl += t['variant_note'].format(variants=', '.join(
                     f"'{r.get('query') or r.get('page')}' -> {r.get('page') if gsc else r.get('segment')}" for r in related))
             severity = 'LOW' if emerging else 'HIGH' if value >= 5 * min_v else 'MEDIUM'
+            if gsc:
+                ent = {**ent, 'query_variants_by_period': {('current' if emerging else 'previous'): ent['query_variants']}}
             self._finding(ctx, mode, kind, kind, severity, ent,
                           None if emerging else ent['metrics'], ent['metrics'] if emerging else None,
                           {metric: change}, expl,
                           {'missing_period_status': missing_status, 'related_in_other_period': related,
-                           'variant_matching': 'REPORTED_ONLY_NOT_MERGED'},
+                           'variant_matching': 'REPORTED_ONLY_NOT_MERGED',
+                           'query_matching': ('NORMALIZED_CASE_ACCENT_WHITESPACE'
+                                              if cfg.get('normalize_query_variants') else 'EXACT')},
                           {f'{kind}_min_{metric}': min_v})
         rule = 'EMERGING_ENTITIES' if emerging else 'ABSENT_ENTITIES'
         if below:
@@ -1038,10 +1225,8 @@ class FrankenTemporal:
                               'ctr': c['value'] / i['value'] if c['value'] is not None and i['value'] else None,
                               'position': self._weighted(rows(ents), 'position', 'impressions')}
             P, C = side['previous'], side['current']
-            dec = decompose_clicks(P['clicks']['value'], P['impressions']['value'], C['clicks']['value'], C['impressions']['value'])
-            if pd_ and dec['status'] == 'COMPUTED':
-                dec['daily_normalized'] = decompose_clicks(P['clicks']['value'] / pd_, P['impressions']['value'] / pd_,
-                                                           C['clicks']['value'] / cd_, C['impressions']['value'] / cd_)
+            dec = decompose_with_daily(P['clicks']['value'], P['impressions']['value'],
+                                       C['clicks']['value'], C['impressions']['value'], (pd_, cd_) if pd_ else None)
             ctx['decompositions'].append(dec)
             changes = {'clicks': volume_change(P['clicks']['value'], C['clicks']['value'], pd_, cd_),
                        'impressions': volume_change(P['impressions']['value'], C['impressions']['value'], pd_, cd_),
@@ -1071,7 +1256,7 @@ class FrankenTemporal:
         src = str(source or '').upper()
         ctx = {'cfg': cfg, 'lang': lang, 'source': src, 'warnings': [], 'abstentions': [], 'findings': [],
                'blocking': list(blocking), 'days': None, 'bounds': None, 'basis': None,
-               'interventions': [], 'decompositions': [], 'rate_out_of_range': 0}
+               'interventions': [], 'decompositions': [], 'invalid_count': 0}
         prev, cur = list(previous_records or []), list(current_records or [])
         if src not in ('GSC', 'GA4') and not any(b[0] == 'SOURCE_MISMATCH' for b in ctx['blocking']):
             ctx['blocking'].append(('SOURCE_MISMATCH', {'source': source}, 'GSC or GA4'))
@@ -1085,8 +1270,8 @@ class FrankenTemporal:
         prev_ents, cur_ents, structs = {}, {}, {'previous': None, 'current': None}
         if src in ('GSC', 'GA4'):
             build = self._build_gsc if src == 'GSC' else self._build_ga4
-            prev_ents, structs['previous'] = build(ctx, prev)
-            cur_ents, structs['current'] = build(ctx, cur)
+            prev_ents, structs['previous'] = build(ctx, prev, 'previous')
+            cur_ents, structs['current'] = build(ctx, cur, 'current')
             ps, cs = structs['previous'], structs['current']
             if src == 'GA4' and ps['attribution_scope'] != cs['attribution_scope']:
                 ctx['blocking'].append(('ATTRIBUTION_SCOPE_MISMATCH', {'previous': ps['attribution_scope'],
@@ -1105,8 +1290,8 @@ class FrankenTemporal:
         for name, info in (load_info or {}).items():
             if info['rows_rejected']:
                 self._warn(ctx, 'ROWS_REJECTED', period=name, rows_rejected=info['rows_rejected'])
-        if ctx['rate_out_of_range']:
-            self._warn(ctx, 'RATE_OUT_OF_RANGE', values=ctx['rate_out_of_range'])
+        if ctx['invalid_count']:
+            self._warn(ctx, 'INVALID_METRICS', values=ctx['invalid_count'])
 
         matched = [k for k in prev_ents if k in cur_ents]
         prev_only = [k for k in prev_ents if k not in cur_ents]
@@ -1134,7 +1319,9 @@ class FrankenTemporal:
                 self._abstain(ctx, 'POSITION_CHANGE', 'MISSING_METRIC', {'entities': len(everything)},
                               ['position and impressions columns'])
             for key in matched:
-                self._analyze_gsc_pair(ctx, cur_ents[key], prev_ents[key]['metrics'], cur_ents[key]['metrics'])
+                view = {**cur_ents[key], 'query_variants_by_period': {
+                    'previous': prev_ents[key]['query_variants'], 'current': cur_ents[key]['query_variants']}}
+                self._analyze_gsc_pair(ctx, view, prev_ents[key]['metrics'], cur_ents[key]['metrics'])
         else:
             if everything and not any(e['session_key_event_rate_supplied'] for e in everything):
                 self._abstain(ctx, 'SESSION_KEY_EVENT_RATE_CHANGE', 'METRIC_NOT_SUPPLIED', {'entities': len(everything)},
@@ -1149,9 +1336,15 @@ class FrankenTemporal:
         codes = ['SEASONALITY_NOT_ADJUSTED', 'NO_STATISTICAL_SIGNIFICANCE', 'TEMPORAL_ASSOCIATION_ONLY']
         codes += (['GSC_ANONYMIZED_QUERIES', 'GSC_EXPORT_ROW_LIMITS', 'GSC_PRELIMINARY_DATA', 'GSC_AVERAGE_POSITION']
                   if ctx['source'] == 'GSC' else ['GA4_THRESHOLDING_SAMPLING', 'GA4_KEY_EVENTS'])
+        if ctx['source'] == 'GSC' and ctx['cfg'].get('normalize_query_variants'):
+            codes.append('ACCENT_INSENSITIVE_MATCHING')
+        if any(a['reason_code'] in ('CLICKS_EXCEED_IMPRESSIONS', 'POSITIVE_CLICKS_ZERO_IMPRESSIONS')
+               for a in ctx['abstentions']):
+            codes.append('INVALID_METRIC_ATTRIBUTION')
         limitations = [{'code': c, 'description': LIMITS[c][lang_i]} for c in codes]
         limitations += [{'code': w['code'], 'description': w['message']} for w in ctx['warnings']
-                        if w['code'] in ('UNEQUAL_PERIODS', 'WEEKDAY_MIX_DIFFERS', 'POSSIBLE_ROW_LIMIT', 'ROWS_REJECTED')]
+                        if w['code'] in ('UNEQUAL_PERIODS', 'WEEKDAY_MIX_DIFFERS', 'POSSIBLE_ROW_LIMIT',
+                                         'ROWS_REJECTED', 'INVALID_METRICS')]
         matched, prev_only, cur_only = keys
         findings, abstentions = ctx['findings'], ctx['abstentions']
         required = {'finding_id', 'source', 'analysis_mode', 'query', 'page', 'metrics', 'changes', 'severity',
@@ -1166,6 +1359,9 @@ class FrankenTemporal:
             'findings_unverified': all(f['verification_status'] == 'UNVERIFIED' for f in findings),
             'no_causal_claims': all(not f['temporal_context']['causal_claim'] for f in findings),
             'unique_finding_ids': len({f['finding_id'] for f in findings}) == len(findings),
+            # Every input row with an entity identifier belongs to exactly one entity (no row lost or duplicated).
+            'rows_accounted': all(s is None or s['rows_assigned_to_entities'] + s['skipped_without_entity'] == s['records']
+                                  for s in structs.values()),
         }
         summary = {
             'source': ctx['source'], 'analysis_mode': 'TEMPORAL_COMPARISON', 'output_language': ctx['lang'],
@@ -1270,7 +1466,7 @@ def _run_demos(selected: Optional[List[int]] = None) -> int:
         assert s['entities'] == {'previous': 3, 'current': 3, 'matched': 3,
                                  'unmatched_previous_only': 0, 'unmatched_current_only': 0}
         assert pc['previous']['days_inclusive'] == 28 and pc['current']['days_inclusive'] == 28
-        assert pc['equal_duration'] and pc['volume_basis'] == 'RAW' and pc['comparison_type'] == 'CONSECUTIVE'
+        assert pc['equal_duration'] and pc['volume_basis'] == 'RAW_TOTALS' and pc['comparison_type'] == 'CONSECUTIVE'
         assert pc['overlapping'] is False and pc['weekday_mix_equal'] is True
         decline = by(r, 'CLICK_DECLINE', query='running shoes')
         assert len(decline) == 1 and abs(decline[0]['changes']['clicks']['relative_change'] + 0.4) < 1e-12
@@ -1419,9 +1615,10 @@ def _run_demos(selected: Optional[List[int]] = None) -> int:
                 g('tiny old', '/t', 1.0, 20.0, 9.0)]
         cur = [g('running shoes', '/a', 55.0, 1100.0, 4.0), g('new query', '/n', 25.0, 700.0, 7.0),
                g('tiny new', '/t2', 0.0, 15.0, 30.0)]
-        r = engine.compare_records(prev, cur, 'GSC', P28)
+        # Exact matching requested explicitly (variant matching is the default since demo 17's patch).
+        r = engine.compare_records(prev, cur, 'GSC', {**P28, 'normalize_query_variants': False})
         common(r)
-        assert r['summary']['entities']['matched'] == 0, 'Distinct original variants are not merged'
+        assert r['summary']['entities']['matched'] == 0, 'Exact matching: distinct original variants are not merged'
         new = by(r, 'EMERGING_QUERY', query='new query')[0]
         assert new['metrics']['previous'] is None and new['changes']['impressions']['confirmed_zero'] is False
         assert new['changes']['impressions']['status'] == 'ENTITY_NOT_IN_PREVIOUS_DATASET'
@@ -1584,6 +1781,187 @@ def _run_demos(selected: Optional[List[int]] = None) -> int:
         for f in es['findings']:
             assert not any(w in f['explanation'].lower() for w in ('causó', 'debido a', 'provocó'))
         print(f"  ES: {f_es['explanation'][:110]}...")
+
+    P10_30 = {'previous_period': {'start': '2025-01-01', 'end': '2025-01-10'},
+              'current_period': {'start': '2025-01-11', 'end': '2025-02-09'}}
+    U_PREV, U_CUR = [g('q', '/a', 100.0, 1000.0, 3.0)], [g('q', '/a', 150.0, 1500.0, 3.0)]
+
+    @demo(13, 'Unequal-period directional consistency (EN / ES)')
+    def _d13():
+        en = engine.compare_records(U_PREV, U_CUR, 'GSC', P10_30)
+        es = engine.compare_records(U_PREV, U_CUR, 'GSC', {**P10_30, 'output_language': 'es'})
+        common(en)
+        common(es)
+        assert not by(en, 'CLICK_GROWTH') and not by(en, 'IMPRESSION_GROWTH'), 'Direction follows the daily basis'
+        f = by(en, 'CLICK_DECLINE', query='q')[0]
+        ev = f['evidence']
+        assert f['comparison_basis'] == 'DAILY_NORMALIZED' and ev['comparison_basis'] == 'DAILY_NORMALIZED'
+        assert ev['raw_totals'] == {'absolute_change': 50.0, 'relative_change': 0.5, 'direction': 'up'}
+        assert ev['daily_normalized']['direction'] == 'down' and ev['daily_normalized']['absolute_change_per_day'] == -5.0
+        assert abs(ev['daily_normalized']['relative_change'] + 0.5) < 1e-12 and ev['directions_diverge'] is True
+        assert ev['comparison_basis_relative_change'] == ev['daily_normalized']['relative_change']
+        assert ev['thresholds']['volume_thresholds_applied_to'] == 'DAILY_NORMALIZED'
+        assert ev['evidence_gate_basis'] == 'RAW_OBSERVED_COUNTS' and f['severity'] == 'HIGH'
+        assert 'average daily clicks decreased from 10 to 5 (-5/day, -50.0%' in f['explanation']
+        assert 'Total clicks increased from 100 to 150 (+50, +50.0%; RAW_TOTALS)' in f['explanation']
+        imp = by(en, 'IMPRESSION_DECLINE', query='q')[0]['explanation']
+        assert 'average daily impressions decreased from 100 to 50' in imp
+        assert 'Total impressions increased from 1000 to 1500 (+500, +50.0%; RAW_TOTALS)' in imp
+        assert not [x for x in en['findings'] if 'CTR' in x['analysis_mode']]
+        assert en['period_comparison']['totals']['changes']['ctr']['percentage_point_change'] == 0
+        f_es = by(es, 'CLICK_DECLINE', query='q')[0]['explanation']
+        assert 'el promedio diario de clics disminuyó de 10 a 5 (-5/día, -50.0%' in f_es
+        assert 'El total de clics aumentó de 100 a 150 (+50, +50.0%; RAW_TOTALS)' in f_es
+        for x in en['findings']:
+            assert 'decreased from 100 to 150' not in x['explanation'] and 'decreased from 1000 to 1500' not in x['explanation']
+        for x in es['findings']:
+            assert 'disminuyó de 100 a 150' not in x['explanation'] and 'disminuyó de 1000 a 1500' not in x['explanation']
+        stable = by(en, 'CLICK_DECLINE_STABLE_POSITION', query='q')[0]
+        assert 'Comparison basis: DAILY_NORMALIZED' in stable['explanation'] and stable['evidence']['directions_diverge']
+        print(f"  EN: {f['explanation'][:150]}...")
+
+    @demo(14, 'Raw and daily click decomposition reconcile independently')
+    def _d14():
+        r = engine.compare_records(U_PREV, U_CUR, 'GSC', P10_30)
+        common(r)
+        f = by(r, 'CLICK_DECLINE', query='q')[0]
+        raw = f['changes']['click_decomposition']
+        daily = raw['daily_normalized']
+        assert (raw['comparison_basis'], raw['units'], daily['comparison_basis'], daily['units']) == \
+               ('RAW_TOTALS', 'clicks', 'DAILY_NORMALIZED', 'clicks/day')
+        assert abs(raw['impression_contribution'] - 50) < 1e-9 and raw['ctr_contribution'] == 0
+        assert raw['observed_click_change'] == 50 and raw['reconciled'] and abs(raw['reconciliation_residual']) < 1e-9
+        assert abs(daily['impression_contribution'] + 5) < 1e-9 and daily['ctr_contribution'] == 0
+        assert daily['observed_click_change'] == -5 and daily['reconciled'] and abs(daily['reconciliation_residual']) < 1e-9
+        assert f['changes']['click_decomposition_basis_used'] == 'DAILY_NORMALIZED'
+        assert '(DAILY_NORMALIZED, clicks/day): impression component -5.00, CTR component +0.00' in f['explanation']
+        assert 'impression component +50.00' not in f['explanation'], 'Raw decomposition must not explain a daily decline'
+        assert raw['interpretation'] == daily['interpretation'] == 'MATHEMATICAL_COMPONENTS_NOT_CAUSES'
+        tot = r['period_comparison']['totals']['changes']['click_decomposition']
+        assert tot['reconciled'] and tot['daily_normalized']['reconciled'] and tot['daily_normalized']['observed_click_change'] == -5
+        es = engine.compare_records(U_PREV, U_CUR, 'GSC', {**P10_30, 'output_language': 'es'})
+        assert '(DAILY_NORMALIZED, clics/día)' in by(es, 'CLICK_DECLINE', query='q')[0]['explanation']
+        eq = engine.compare_records(U_PREV, U_CUR, 'GSC', P28)
+        g_eq = by(eq, 'CLICK_GROWTH', query='q')[0]
+        assert g_eq['changes']['click_decomposition_basis_used'] == 'RAW_TOTALS'
+        assert 'daily_normalized' not in g_eq['changes']['click_decomposition']
+        assert '(RAW_TOTALS, clicks): impression component +50.00, CTR component +0.00' in g_eq['explanation']
+        print(f"  raw: +{raw['impression_contribution']:.0f} / {raw['ctr_contribution']:.0f}; "
+              f"daily: {daily['impression_contribution']:.0f} / {daily['ctr_contribution']:.0f} clicks/day")
+
+    @demo(15, 'Chronologically reversed periods are rejected, not swapped')
+    def _d15():
+        prev, cur = [g('q', '/a', 100.0, 2000.0, 3.0)], [g('q', '/a', 40.0, 2000.0, 8.0)]
+        cfg = {'previous_period': {'start': '2025-03-01', 'end': '2025-03-28'},
+               'current_period': {'start': '2025-01-01', 'end': '2025-01-28'},
+               'interventions': [{'date': '2025-02-10', 'label': 'Migration'}]}
+        r = engine.compare_records(prev, cur, 'GSC', cfg)
+        common(r)
+        pc = r['period_comparison']
+        assert not r['findings'] and r['summary']['comparison_performed'] is False and pc['totals'] is None
+        assert 'REVERSED_PERIOD_ORDER' in reasons(r) and 'OVERLAPPING_PERIODS' not in reasons(r)
+        assert pc['status'] == 'REVERSED_ORDER' and pc['reversed_order'] is True and pc['comparison_type'] is None
+        assert pc['previous']['start'] == '2025-03-01' and pc['current']['start'] == '2025-01-01', 'Not swapped'
+        assert 'REVERSED_PERIOD_ORDER' in {w['code'] for w in r['warnings']}
+        assert pc['interventions'][0]['location'] == 'UNKNOWN_PERIODS'
+        both = engine.compare_records(prev, cur, 'GSC', {'previous_period': {'start': '2025-01-10', 'end': '2025-02-10'},
+                                                        'current_period': {'start': '2025-01-01', 'end': '2025-01-31'}})
+        assert {'REVERSED_PERIOD_ORDER', 'OVERLAPPING_PERIODS'} <= reasons(both) and not both['findings']
+        fwd = engine.compare_records(prev, cur, 'GSC', {'previous_period': {'start': '2025-01-01', 'end': '2025-01-31'},
+                                                       'current_period': {'start': '2025-01-25', 'end': '2025-02-24'}})
+        assert 'OVERLAPPING_PERIODS' in reasons(fwd) and 'REVERSED_PERIOD_ORDER' not in reasons(fwd)
+        ga = engine.compare_records([{'landing_page': '/a', 'sessions': 500.0}], [{'landing_page': '/a', 'sessions': 100.0}], 'GA4', cfg)
+        assert not ga['findings'] and 'REVERSED_PERIOD_ORDER' in reasons(ga)
+        print(f"  reasons={sorted(reasons(r))}")
+
+    @demo(16, 'Invalid metrics, missing metrics and legitimate zeros')
+    def _d16():
+        bad = [('neg', -5.0, 100.0, 3.0, None), ('over', 50.0, 10.0, 3.0, None), ('zeroimp', 5.0, 0.0, None, None),
+               ('badctr', 10.0, 100.0, 3.0, 1.5), ('inf', float('inf'), 100.0, 3.0, None),
+               ('badpos', 10.0, 100.0, 0.0, None), ('text', 'abc', 100.0, 3.0, None),
+               ('valid zero', 0.0, 500.0, 5.0, None), ('missing', None, 100.0, 3.0, None)]
+        prev = [{**g(q, '/' + q, c, i, p), **({'ctr': ctr} if ctr is not None else {})} for q, c, i, p, ctr in bad]
+        cur = [g(q, '/' + q, 0.0 if q == 'valid zero' else 10.0, 500.0 if q == 'valid zero' else 100.0,
+                 5.0 if q == 'valid zero' else 3.0) for q, *_ in bad]
+        r = engine.compare_records(prev, cur, 'GSC', P28)
+        common(r)
+        val = {a['query']: a for a in r['abstentions'] if a['rule'] == 'METRIC_VALIDATION'}
+        expected = {'neg': 'NEGATIVE_COUNT', 'over': 'CLICKS_EXCEED_IMPRESSIONS', 'zeroimp': 'POSITIVE_CLICKS_ZERO_IMPRESSIONS',
+                    'badctr': 'CTR_OUT_OF_RANGE', 'inf': 'NON_FINITE', 'badpos': 'INVALID_POSITION', 'text': 'NON_NUMERIC'}
+        assert {q: a['reason_code'] for q, a in val.items()} == expected, val
+        assert val['neg']['available_evidence']['original_value'] == -5.0
+        assert val['over']['available_evidence']['related_values'] == {'impressions': 10.0}
+        assert val['inf']['available_evidence']['original_value'] is None
+        assert val['inf']['available_evidence']['original_value_repr'] == 'inf'
+        assert val['text']['available_evidence']['original_value_repr'] == "'abc'"
+        assert val['badctr']['available_evidence']['original_value'] == 1.5
+        assert all(a['available_evidence']['period'] == 'previous' for a in val.values())
+        click_abs = {a['query']: a['reason_code'] for a in r['abstentions'] if a['rule'] == 'CLICK_CHANGE'}
+        assert click_abs['neg'] == 'INVALID_METRIC' and click_abs['missing'] == 'MISSING_METRIC'
+        assert 'valid zero' not in click_abs and not [f for f in r['findings'] if f['query'] == 'valid zero']
+        tp = r['period_comparison']['totals']['previous']
+        assert tp['impressions']['value'] == 1110.0, 'Unrelated valid impressions are kept'
+        assert tp['clicks']['value'] is None and tp['clicks']['entities_with_value'] == 3
+        assert tp['clicks']['observed_partial_sum'] == 20.0, 'badctr 10 + badpos 10 + observed zero 0'
+        assert not [f for f in r['findings'] if f['query'] == 'badctr'], 'Reported CTR ignored; computed CTR 10% both'
+        assert {a['query']: a['reason_code'] for a in r['abstentions'] if a['rule'] == 'POSITION_CHANGE'}['badpos'] == 'INVALID_METRIC'
+        assert 'INVALID_METRICS' in {w['code'] for w in r['warnings']}
+        assert 'INVALID_METRIC_ATTRIBUTION' in {x['code'] for x in r['period_comparison']['limitations']}
+        ga_prev = [{'landing_page': '/r', 'sessions': 200.0, 'engagement_rate': 1.2},
+                   {'landing_page': '/k', 'sessions': 100.0, 'key_events': 250.0, 'engagement_rate': 0.5},
+                   {'landing_page': '/e', 'sessions': 100.0, 'engaged_sessions': 150.0, 'engagement_rate': 0.6},
+                   {'landing_page': '/s', 'sessions': -3.0, 'session_key_event_rate': -0.1}]
+        ga_cur = [{'landing_page': '/r', 'sessions': 200.0, 'engagement_rate': 0.5},
+                  {'landing_page': '/k', 'sessions': 100.0, 'key_events': 100.0, 'engagement_rate': 0.5},
+                  {'landing_page': '/e', 'sessions': 100.0, 'engaged_sessions': 60.0, 'engagement_rate': 0.6},
+                  {'landing_page': '/s', 'sessions': 50.0, 'session_key_event_rate': 0.1}]
+        ga = engine.compare_records(ga_prev, ga_cur, 'GA4', P28)
+        common(ga)
+        gval = sorted((a['page'], a['available_evidence']['metric'], a['reason_code'])
+                      for a in ga['abstentions'] if a['rule'] == 'METRIC_VALIDATION')
+        assert gval == [('/e', 'engaged_sessions', 'ENGAGED_EXCEEDS_SESSIONS'), ('/r', 'engagement_rate', 'RATE_OUT_OF_RANGE'),
+                        ('/s', 'session_key_event_rate', 'RATE_OUT_OF_RANGE'), ('/s', 'sessions', 'NEGATIVE_COUNT')], gval
+        kes = by(ga, 'KEY_EVENTS_PER_SESSION_DECREASE', page='/k')[0]
+        assert kes['metrics']['previous']['key_events_per_session'] == 2.5, 'Key events per session > 1 is valid'
+        assert kes['metrics']['current']['key_events_per_session'] == 1.0
+        eng = [a for a in ga['abstentions'] if a['rule'] == 'ENGAGEMENT_RATE_CHANGE' and a['page'] == '/r']
+        assert eng and eng[0]['reason_code'] == 'INVALID_METRIC'
+        assert not [f for f in ga['findings'] if f['page'] == '/e' and 'ENGAGEMENT' in f['analysis_mode']]
+        print(f"  GSC validation codes={sorted(set(expected.values()))}")
+
+    @demo(17, 'Temporal query variants, distinct pages, exact option, metric conservation')
+    def _d17():
+        A, C_, D = 'https://example.com/a', 'https://example.com/c', 'https://example.com/d'
+        prev = [g('Running Shoes', A, 30.0, 600.0, 4.0), g('running  shoes', A, 20.0, 400.0, 6.0),
+                g('running shoes', C_, 10.0, 200.0, 5.0), g('año nuevo', D, 40.0, 400.0, 3.0)]
+        cur = [g('running shoes', 'https://www.example.com/a/', 80.0, 1000.0, 4.0),
+               g('running shoes', C_, 10.0, 200.0, 5.0), g('ano nuevo', D, 40.0, 400.0, 3.0)]
+        norm = engine.compare_records(prev, cur, 'GSC', P28)
+        common(norm)
+        e = norm['summary']['entities']
+        assert e == {'previous': 3, 'current': 3, 'matched': 3, 'unmatched_previous_only': 0, 'unmatched_current_only': 0}
+        f = by(norm, 'CLICK_GROWTH', page='example.com/a')[0]
+        assert f['query'] == 'running shoes' and f['metrics']['previous']['clicks'] == 50.0
+        assert f['metrics']['previous']['impressions'] == 1000.0 and abs(f['metrics']['previous']['position'] - 4.8) < 1e-12
+        assert f['query_variants'] == {'previous': ['Running Shoes', 'running  shoes'], 'current': ['running shoes']}
+        assert not by(norm, 'CLICK_GROWTH', page='example.com/c'), 'Distinct page stays a separate entity'
+        assert norm['period_comparison']['structure']['previous']['query_matching'] == 'NORMALIZED_CASE_ACCENT_WHITESPACE'
+        assert 'ACCENT_INSENSITIVE_MATCHING' in {x['code'] for x in norm['period_comparison']['limitations']}
+        tp = norm['period_comparison']['totals']['previous']
+        assert tp['clicks']['value'] == sum(x['clicks'] for x in prev) and tp['impressions']['value'] == 1600.0
+        rep = engine.compare_records([g('B', '/x', 1.0, 10.0, 2.0), g('b', '/x', 1.0, 10.0, 2.0), g('b', '/x', 1.0, 10.0, 2.0)],
+                                     [g('B', '/x', 1.0, 10.0, 2.0)], 'GSC', P28)
+        assert rep['summary']['entities']['matched'] == 1
+        exact = engine.compare_records(prev, cur, 'GSC', {**P28, 'normalize_query_variants': False})
+        common(exact)
+        ee = exact['summary']['entities']
+        assert ee == {'previous': 4, 'current': 3, 'matched': 1, 'unmatched_previous_only': 3, 'unmatched_current_only': 2}
+        assert by(exact, 'ABSENT_QUERY', query='año nuevo') and by(exact, 'EMERGING_QUERY', query='ano nuevo')
+        assert exact['period_comparison']['structure']['current']['query_matching'] == 'EXACT'
+        assert 'ACCENT_INSENSITIVE_MATCHING' not in {x['code'] for x in exact['period_comparison']['limitations']}
+        assert exact['period_comparison']['totals']['previous']['clicks']['value'] == 100.0, 'Conserved in exact mode'
+        assert exact['summary']['structural_checks']['rows_accounted'] and norm['summary']['structural_checks']['rows_accounted']
+        print(f"  normalized matched={e['matched']} exact matched={ee['matched']}")
 
     failures = []
     try:
