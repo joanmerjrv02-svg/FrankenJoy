@@ -35,7 +35,15 @@ Detection (implemented patterns only; NOT complete PII detection):
   'ñ' also matches 'n' because upstream normalizers strip it, while aliases keep
   'ñ' and 'n' identifiers distinct) and also checks
   percent-encoded, HTML-entity, \\uXXXX / \\xXX escaped and [.]-obfuscated forms.
-  Limitations: names, brands, addresses or locations not supplied by the caller
+  Contextual detection (ES / EN): credentials after "la clave es", "la contraseña es",
+  "password is", "pin:", ... (ambiguous words such as "clave" or "key" only when the value
+  looks like a secret: digits, symbols or mixed case; years and percentages excluded), and
+  compact telephone numbers after labels ("Telefono:") or calling expressions
+  ("llamar al", "llame al", "call", "call us at", "marque el").
+  Limitations: secrets without context or a known format (a bare "Sup3r", or
+  "la clave es hunter" with a plain word after an ambiguous term), unlabeled compact
+  numbers, and personal data not supplied by the caller are not detected. Names, brands,
+  addresses or locations not supplied by the caller
   are not recognized; bare non-protected domains without scheme/www, base64 or
   other encodings, images and free-form addresses are not detected; phone
   detection can miss unusual formats and can flag digit sequences such as
@@ -245,8 +253,64 @@ def _phone_like(value) -> bool:
     return False
 
 
-def _labeled_phones(text: str):
-    return [m for m in LABELED_PHONE_RE.finditer(text) if 7 <= len(re.sub(r'\D', '', m.group(3))) <= 15]
+# Calling expressions (ES / EN) followed by a number: "llamar al 3001234567", "llame al",
+# "llámenos al", "marque el", "call", "call us at", "dial". The verb must be a whole word
+# ("llamadas 3001234567" is a metric label, not a call instruction).
+CALL_PHONE_RE = re.compile(r'(?i)(?<![\w])(?:ll[aá]m(?:ar|e|a|enos|anos|ame)|marc(?:ar|a)|marque|'
+                           r'call(?:\s+(?:us|me|them))?|dial|ring|text(?:\s+(?:us|me))?)(?![\w])'
+                           r'(?:\s+(?:al|a|el|at|on|to|n[uú]mero|number))*\s*[:#]?\s*(?P<num>\+?\(?\d[\d().\s-]{5,}\d)')
+
+
+def _labeled_phones(text: str) -> List[Tuple[int, int]]:
+    """
+    Spans of compact numbers (7-15 digits) introduced by a telephone label or a calling
+    expression. Numbers without such context are left alone, so analytics metrics in
+    free text ("impresiones 3001234567") are not redacted.
+    """
+    spans = [m.span(3) for m in LABELED_PHONE_RE.finditer(text)]
+    spans += [m.span('num') for m in CALL_PHONE_RE.finditer(text)]
+    spans = sorted(sp for sp in spans if 7 <= len(re.sub(r'\D', '', text[sp[0]:sp[1]])) <= 15)
+    result: List[Tuple[int, int]] = []
+    for sp in spans:   # drop overlaps (a label and a calling verb can introduce the same number)
+        if not result or sp[0] >= result[-1][1]:
+            result.append(sp)
+    return result
+
+
+# Contextual credentials: "la clave es X", "la contraseña es X", "password is X", "pin: X".
+# STRONG words always denote a secret; AMBIGUOUS ones ("clave", "key", "secret"...) also mean
+# "the key point", so their value is redacted only when it looks like a secret (see
+# _contextual_secret). "palabra(s) clave" is an SEO keyword, never a credential.
+_CRED_STRONG = r'contrase(?:ñ|n)a|password|passcode|passphrase|passwd|pwd|clave\s+de\s+acceso'
+_CRED_AMBIGUOUS = r'clave|key|pin|secret|secreto|token'
+CONTEXT_CRED_RE = re.compile(
+    r'(?i)(?<![\w])(?:(?:la|el|mi|tu|su|the|my|your|our)\s+)?(?<!palabra )(?<!palabras )'
+    r'(?P<kind>' + _CRED_STRONG + '|' + _CRED_AMBIGUOUS + r')'
+    r'(?:\s+(?:de\s+acceso|del?\s+wifi|wifi|actual|nueva|new|del?\s+usuario))?'
+    r'\s*(?:\b(?:es|era|ser[aá]|is|was)\b|:|=)\s*:?\s*(?P<val>(?!\[REDACTED)[^\s,;"\']{4,})')
+
+
+def _contextual_secret(kind: str, value: str) -> bool:
+    if len(value) < 4:
+        return False
+    if re.fullmatch(_CRED_STRONG, kind, re.I):
+        return True
+    if re.fullmatch(r'\d+', value):
+        return not re.fullmatch(r'(?:19|20)\d\d', value)    # PIN-like digits, but not a year
+    if re.fullmatch(r'[\d.,]+%?', value):
+        return False                                         # metric or percentage
+    return bool(re.search(r'\d', value) or re.search(r'[^\w/-]', value)
+                or (re.search(r'[a-z]', value) and re.search(r'[A-Z]', value[1:])))
+
+
+def _contextual_credentials(text: str) -> List[Tuple[int, int]]:
+    """Spans of secret values after a credential expression (trailing punctuation excluded)."""
+    spans = []
+    for m in CONTEXT_CRED_RE.finditer(text):
+        value = m.group('val').rstrip('.,;:!?)')
+        if _contextual_secret(m.group('kind'), value):
+            spans.append((m.start('val'), m.start('val') + len(value)))
+    return spans
 
 
 def _is_phone(candidate: str) -> bool:
@@ -429,7 +493,8 @@ class FrankenShield:
             view = unicodedata.normalize('NFKC', view).translate(_ZERO_WIDTH)
             if URL_CRED_RE.search(view):
                 return 'URL_CREDENTIALS'
-            if any(r.search(view) for r in CREDENTIAL_RES) or SECRET_KV_RE.search(view):
+            if (any(r.search(view) for r in CREDENTIAL_RES) or SECRET_KV_RE.search(view)
+                    or _contextual_credentials(view)):   # independent check of contextual secrets
                 return 'CREDENTIAL'
             for m in EMAIL_RE.finditer(view):
                 # Only email aliases issued by this instance are trusted.
@@ -627,6 +692,8 @@ class FrankenShield:
         for regex in CREDENTIAL_RES:
             s = regex.sub(REDACTED_CREDENTIAL, s)
         s = SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + m.group(3) + REDACTED_CREDENTIAL + m.group(3), s)
+        for a, b in reversed(_contextual_credentials(s)):   # "la clave es X" -> "la clave es [REDACTED_CREDENTIAL]"
+            s = s[:a] + REDACTED_CREDENTIAL + s[b:]
         s = URL_RE.sub(self._replace_url, s)
         s = self._alias_host_re().sub(self._replace_url, s)   # untrusted scheme-less alias URLs
         s = EMAIL_RE.sub(lambda m: m.group() if m.group().lower() in self._emails.values() else
@@ -639,10 +706,11 @@ class FrankenShield:
         ip_aliases = [self._alias_for(self._ips, s[a:b].lower(), 'ip-redacted-{n:02d}') for a, b in ip_spans]
         for (a, b), alias in reversed(list(zip(ip_spans, ip_aliases))):   # numbered left to right
             s = s[:a] + alias + s[b:]
-        labeled = _labeled_phones(s)   # compact numbers after a telephone label, numbered left to right
-        aliases = [self._alias_for(self._phones, re.sub(r'\D', '', m.group(3)), 'phone-redacted-{n:02d}') for m in labeled]
-        for m, alias in reversed(list(zip(labeled, aliases))):
-            s = s[:m.start(3)] + alias + s[m.end(3):]
+        # Compact numbers after a telephone label or calling expression, numbered left to right.
+        labeled = _labeled_phones(s)
+        aliases = [self._alias_for(self._phones, re.sub(r'\D', '', s[a:b]), 'phone-redacted-{n:02d}') for a, b in labeled]
+        for (a, b), alias in reversed(list(zip(labeled, aliases))):
+            s = s[:a] + alias + s[b:]
         s = PHONE_RE.sub(lambda m: self._alias_for(self._phones, re.sub(r'\D', '', m.group()), 'phone-redacted-{n:02d}')
                          if _is_phone(m.group()) else m.group(), s)
         # Quoted query citations ("Query 'x' ...", as FrankenSight / FrankenTemporal write them)
@@ -1458,6 +1526,48 @@ def _run_demos(selected: Optional[List[int]] = None) -> int:
         assert out['page'].startswith('https://client-entity.example/page-') and out['tup'][0] == out['page']
         assert s.verify_no_leaks(out) is True
         print(f"  {out['t']}")
+
+    @demo(20, 'Regression: contextual credentials ("la clave es Sup3r") with negative controls')
+    def _d20():
+        s = new()
+        R = REDACTED_CREDENTIAL
+        positives = {'la clave es Sup3r': f'la clave es {R}', 'La contraseña es gato.': f'La contraseña es {R}.',
+                     'my password is hunter': f'my password is {R}', 'el pin es 4821': f'el pin es {R}',
+                     'la clave del wifi es Casa-2024!': f'la clave del wifi es {R}!',
+                     'clave de acceso: perro': f'clave de acceso: {R}', 'the secret is X9z!q': f'the secret is {R}'}
+        for raw, expected in positives.items():
+            secret = raw.split()[-1].rstrip('.!')
+            raises(lambda r=raw: s.verify_no_leaks({'nota': r}), PrivacyLeakError, 'CREDENTIAL', secret=secret)
+            out = s.anonymize_report({'nota': raw})
+            assert out['nota'] == expected, out['nota']
+            assert s.verify_no_leaks(out) is True
+        # Negative controls: "clave" / "key" as "key point", SEO keywords, years, metrics, ordinary text.
+        negatives = ['La clave es optimizar el título', 'la clave es CTR', 'La clave es 2025', 'la clave es 12.5%',
+                     'la palabra clave es lavadora2025', 'the key is consistency', 'password policy updated in 2025',
+                     'Clave: mejorar posición 3.75 con 1500 clics', 'Key events per session can exceed 1']
+        out = s.anonymize_report({'t': negatives, 'metrics': {'clicks': 4821, 'ctr': 0.0235}})
+        assert out['t'] == negatives and out['metrics'] == {'clicks': 4821, 'ctr': 0.0235}
+        assert all(s.verify_no_leaks({'t': n}) for n in negatives)
+        print(f"  {len(positives)} contextual secrets redacted; {len(negatives)} negative controls untouched")
+
+    @demo(21, 'Regression: calling expressions ("llamar al 3001234567") with negative controls')
+    def _d21():
+        s = new()
+        positives = ['llamar al 3001234567', 'Llame al 300 123 4568', 'llámenos al +57 3001234569',
+                     'call 3001234570', 'Call us at (300) 123-4571', 'marque el 3001234572']
+        for raw in positives:
+            raises(lambda r=raw: s.verify_no_leaks([r]), PrivacyLeakError, 'PHONE_NUMBER', secret=raw.split()[-1])
+        out = s.anonymize_report({'p': positives, 'phone': 3001234567})
+        assert out['p'][0] == 'llamar al phone-redacted-01' and out['p'][4] == 'Call us at phone-redacted-05', out['p']
+        assert all(re.search(r'phone-redacted-0\d$', x) for x in out['p']), out['p']
+        assert out['phone'] == 'phone-redacted-01', 'Same number, same alias across text and structured fields'
+        assert s.verify_no_leaks(out) is True
+        negatives = ['llamar al cliente mañana', 'llamadas 3001234567', 'impresiones 3001234567', 'call volume 1500',
+                     'llamar al 1500', 'Periodo 2025-01-01 a 2025-01-28', 'CTR 2.35% y posición 3.75']
+        neg = s.anonymize_report({'t': negatives, 'metrics': {'impressions': 3001234567, 'calls': 3001234567}})
+        assert neg['t'] == negatives and neg['metrics'] == {'impressions': 3001234567, 'calls': 3001234567}
+        assert all(s.verify_no_leaks({'t': n}) for n in negatives)
+        print(f"  {out['p']}")
 
     failures = []
     for number in sorted(selected or demos):
