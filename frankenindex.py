@@ -35,11 +35,12 @@ Evidence rules:
   - URL identity is strict: no merging of http/https, www, trailing slash or query variants.
     Redacted URLs (=REDACTED) are never used as identity keys.
 
-Known limitation, pending a separate targeted repair in mandrake.py:
-  mandrake.parse_target() encodes hosts with Python's 'idna' codec (IDNA 2003), which maps ß to
-  'ss' (https://straße.de/ is fetched and recorded as strasse.de). FrankenIndex rejects hosts with
-  IDNA deviation characters (ß, final sigma, ZWJ, ZWNJ) as IDENTITY_UNCERTAIN_IDNA, but it cannot
-  recognize a host that Mandrake already collapsed into its ASCII form in final_url.
+IDNA handling (both modules reject, neither claims full IDNA 2008 compliance):
+  mandrake.parse_target() rejects hosts containing IDNA deviation characters (ß, final sigma, ZWJ,
+  ZWNJ) with IDNA_AMBIGUOUS_HOSTNAME before any DNS resolution or connection, including redirect
+  targets, so such hosts are no longer fetched under their IDNA 2003 ASCII form. FrankenIndex
+  rejects the same characters as IDENTITY_UNCERTAIN_IDNA. Other hosts are still encoded with
+  Python's 'idna' codec (IDNA 2003); remaining IDNA 2003 / IDNA 2008 differences are UNVERIFIED.
 
 Export: export_shareable() projects an explicit allowlist of diagnostic fields, applies
 FrankenShield and fails closed if verification fails. FrankenShield is pseudonymization;
@@ -102,7 +103,7 @@ REPORT_LIMITATIONS = ['URL_INSPECTION_REPORTS_GOOGLE_INDEXED_VERSION_NOT_LIVE_TE
                       'MANDRAKE_ROBOTS_DECISION_APPLIES_TO_ITS_OWN_TOKEN_NOT_GOOGLEBOT',
                       'SEARCH_ANALYTICS_ROWS_NOT_EXHAUSTIVE', 'GSC_PAGE_ATTRIBUTION_TO_CANONICAL_UNVERIFIED',
                       'STRICT_URL_IDENTITY_NO_VARIANT_MERGING', 'OUTCOME_OF_RECOMMENDED_ACTIONS_UNVERIFIED',
-                      'MANDRAKE_IDNA2003_HOST_MAPPING_PENDING_SEPARATE_REPAIR']
+                      'IDNA_DEVIATION_HOSTS_REJECTED_OTHER_IDNA2003_IDNA2008_DIFFERENCES_UNVERIFIED']
 
 
 class FrankenIndexError(Exception):
@@ -3091,8 +3092,8 @@ def _execute(tests, selected) -> int:
     print(f"Real network attempts blocked during the suite (OFF-1 mutant included): {len(_NETWORK_ATTEMPTS)}")
     print("UNVERIFIED: real URL Inspection API responses and quotas (fixtures follow the documentation); real Google TLS, "
           "DNS and OAuth; service-account refresh timing; GSC attribution of impressions to canonical URLs; the time "
-          "Google determined a verdict; outcome of any recommended action. KNOWN LIMITATION: mandrake.parse_target "
-          "maps IDNA deviation characters (ß -> ss) and needs a separate repair.")
+          "Google determined a verdict; outcome of any recommended action. IDNA: deviation characters (ß, ς, ZWJ, ZWNJ) are "
+          "rejected by Mandrake and FrankenIndex; other IDNA 2003 / IDNA 2008 differences are not verified.")
     return 1 if bad else 0
 
 

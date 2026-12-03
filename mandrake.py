@@ -184,6 +184,17 @@ def is_public_ip(ip) -> bool:
                                       or ip.is_private or ip.is_unspecified))
 
 
+# Python's 'idna' codec implements IDNA 2003, which maps these characters (ß -> ss, final sigma -> sigma) or
+# drops them (ZWNJ, ZWJ). IDNA 2008 keeps them, so 'straße.de' and 'strasse.de' are different registrable names.
+# Hosts containing them are rejected instead of being silently fetched as another domain. ñ and accented
+# vowels are not deviations and keep their normal xn-- encoding.
+IDNA_DEVIATIONS = frozenset('\u00df\u03c2\u200c\u200d')
+
+
+def _idna_ambiguous(host: str) -> bool:
+    return any(ch in IDNA_DEVIATIONS for ch in host)
+
+
 def parse_target(url: str) -> Dict[str, Any]:
     """Validate and normalize a URL before any DNS lookup or connection. Raises _Reject."""
     if not isinstance(url, str) or len(url) > 8192 or re.search(r'[\x00-\x1f\x7f]', url):
@@ -214,6 +225,8 @@ def parse_target(url: str) -> Dict[str, Any]:
         host = host.rstrip('.')
         ip = _parse_ipv4_literal(host)
         if ip is None:
+            if _idna_ambiguous(host):
+                raise _Reject('IDNA_AMBIGUOUS_HOSTNAME')   # never fetch a host that IDNA 2003 would silently rewrite
             if not host.isascii():
                 try:
                     host = host.encode('idna').decode('ascii')
@@ -800,7 +813,8 @@ LIMIT_CAPS = {'timeout': 120.0, 'total_budget': 3600.0, 'max_bytes': 50_000_000,
               'sitemap_max_bytes': 50_000_000, 'max_sitemaps': 1000, 'max_sitemap_urls': 1_000_000,
               'max_sitemap_depth': 5, 'max_items': 100_000, 'max_text': 100_000}
 SECURITY_REJECTIONS = {'MALFORMED_URL', 'SCHEME_NOT_ALLOWED', 'CREDENTIALS_IN_URL', 'MISSING_HOST', 'INVALID_HOSTNAME',
-                       'INVALID_IP_LITERAL', 'IPV6_ZONE_NOT_ALLOWED', 'NON_PUBLIC_DESTINATION', 'DNS_INVALID_ANSWER'}
+                       'INVALID_IP_LITERAL', 'IPV6_ZONE_NOT_ALLOWED', 'NON_PUBLIC_DESTINATION', 'DNS_INVALID_ANSWER',
+                       'IDNA_AMBIGUOUS_HOSTNAME'}
 BUDGET_CODES = {'MAX_REQUESTS_REACHED', 'TIME_BUDGET_EXHAUSTED'}
 PROPAGATED_ROBOTS_ISSUES = SECURITY_REJECTIONS | BUDGET_CODES | {'DNS_FAILURE', 'ORIGIN_NOT_ALLOWED'}
 
@@ -2359,6 +2373,29 @@ def _run_acceptance(selected: Optional[List[str]] = None) -> int:
             run(lambda: new(clock, net, total_budget=10.0, timeout=5.0).inspect(SHOP + '/'))
             assert net.sockets and all(s.closed for s in net.sockets), f'{name}: socket left open'
         assert threading.active_count() == threads, 'no background HTTP worker left running'
+
+    @at('REG-8', [(mod, '_idna_ambiguous', lambda host: False)])
+    def _reg8():
+        for url in ('https://straße.de/', 'https://STRA\u1e9eE.de/', 'https://σοφος.gr/', 'https://a\u200db.com/',
+                    'https://a\u200cb.com/x'):
+            try:
+                parse_target(url)
+                category = None
+            except _Reject as reject:
+                category = reject.category
+            assert category == 'IDNA_AMBIGUOUS_HOSTNAME', (url, category)
+        for url in ('https://floristería.co/', 'https://niño.co/', 'https://pequeñas-flores.com.co/'):
+            assert parse_target(url)['host'].startswith('xn--'), url   # positive control: Spanish IDNs still work
+        clock, net = setup({'strasse.de': [A]})
+        r = run(lambda: new(clock, net).inspect('https://straße.de/'))
+        assert r['acquisition_status'] == 'REJECTED_URL' and r['pages'][0]['reason'] == 'IDNA_AMBIGUOUS_HOSTNAME', r['pages'][0]['reason']
+        assert net.dns_calls == [] and net.connects == [], 'a rewritten host was resolved or contacted'
+        clock, net = setup({'strasse.de': [B]})
+        net.route(A, '/', status=301, headers=[('Location', 'https://straße.de/x')], body='')
+        r = run(lambda: new(clock, net, min_interval=0.0).inspect(SHOP + '/'))
+        assert r['pages'][0]['acquisition_status'] == 'REDIRECT_BLOCKED' and r['pages'][0]['reason'] == 'IDNA_AMBIGUOUS_HOSTNAME', \
+            (r['pages'][0]['acquisition_status'], r['pages'][0]['reason'])
+        assert 'strasse.de' not in net.dns_calls, 'the redirect target was resolved as another domain'
 
     #<<TESTS>>
     return _execute(tests, selected)
