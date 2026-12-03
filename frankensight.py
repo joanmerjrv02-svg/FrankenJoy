@@ -50,6 +50,7 @@ import json
 import os
 import time
 import re
+import unicodedata
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
 from urllib.parse import urlparse, unquote
@@ -130,6 +131,16 @@ DEFAULT_CONFIG = {
     'ga4_low_key_event_rate_threshold': 0.01,  # 1%
     'ga4_high_performing_sessions_threshold': 50,
     'hybrid_url_match_normalized': True,
+    # Statistical confidence
+    'min_impressions_for_ctr_confidence': 100,
+    'wilson_confidence_level': 0.95,  # 95% confidence
+    # Position-aware thresholds
+    'gsc_good_position_threshold': 3.0,  # positions 1-3
+    'gsc_page_one_threshold': 10.0,  # position 10
+    # Bilingual reporting
+    'output_language': 'en',  # 'en' or 'es'
+    # Query normalization
+    'normalize_query_variants': True,
 }
 
 
@@ -144,11 +155,139 @@ class FrankenSight:
     def __init__(self):
         """Initialize FrankenSight analytics engine."""
         self.findings_counter = 0
+        
+        # Bilingual text templates
+        self.text = {
+            'en': {
+                'low_ctr_explanation': "Query '{query}' receives {impressions} impressions but has a CTR of only {ctr:.2f}%, significantly below the {threshold:.0f}% threshold.",
+                'low_ctr_explanation_poor_ranking': "Query '{query}' receives {impressions} impressions with CTR {ctr:.2f}% at average position {position:.1f}. Low visibility from poor ranking likely contributes to low CTR.",
+                'low_ctr_explanation_insufficient_data': "Query '{query}' has CTR {ctr:.2f}% with only {impressions} impressions. Insufficient sample size for statistical confidence.",
+                'ranking_opportunity_page_one': "Query '{query}' ranks at average position {position:.1f} with {impressions} impressions. Typically on page 1; small improvements in content or CTR could yield gains.",
+                'ranking_opportunity_page_two': "Query '{query}' ranks at average position {position:.1f} with {impressions} impressions. Reaching top 10 positions would significantly increase visibility.",
+                'ranking_opportunity_page_three_plus': "Query '{query}' ranks at average position {position:.1f} with {impressions} impressions. Major improvements needed to reach competitive positions.",
+                'insufficient_sample': "Insufficient sample size for statistical confidence",
+                'title_meta_causes': 'Title or meta description may not be compelling',
+                'intent_mismatch': 'Search intent mismatch between query and page content',
+                'low_visibility': 'Lower ranking position reducing visibility',
+                'serp_features': 'SERP features (featured snippets, ads) capturing attention',
+                'content_gap': 'Content quality or depth gap compared to top-ranking pages',
+                'missing_keywords': 'Missing relevant keywords or semantic coverage',
+                'backlinks': 'Insufficient backlink authority',
+                'technical_seo': 'Technical SEO issues affecting crawlability or indexing',
+                'ux_signals': 'User experience signals (page speed, mobile usability)',
+                'review_title': 'Review and optimize title tag for the query',
+                'improve_meta': 'Improve meta description to better match search intent',
+                'analyze_competitors': 'Analyze competing results for compelling patterns',
+                'structured_data': 'Consider adding structured data to enhance SERP appearance',
+                'content_gap_analysis': 'Conduct content gap analysis against top 3 ranking pages',
+                'expand_content': 'Expand content to cover related subtopics and user questions',
+                'internal_linking': 'Improve internal linking to this page',
+                'acquire_backlinks': 'Acquire relevant backlinks from authoritative sources',
+                'optimize_speed': 'Optimize page speed and Core Web Vitals',
+                'low_ctr_rule': "CTR < {threshold}% with impressions >= {min_impressions}",
+                'ranking_opportunity_rule': "Position between {min_pos} and {max_pos} with impressions >= {min_impressions}",
+            },
+            'es': {
+                'low_ctr_explanation': "La consulta '{query}' recibe {impressions} impresiones pero tiene un CTR de solo {ctr:.2f}%, significativamente por debajo del umbral del {threshold:.0f}%.",
+                'low_ctr_explanation_poor_ranking': "La consulta '{query}' recibe {impressions} impresiones con CTR {ctr:.2f}% en la posición promedio {position:.1f}. La baja visibilidad por un mal posicionamiento probablemente contribuye al bajo CTR.",
+                'low_ctr_explanation_insufficient_data': "La consulta '{query}' tiene un CTR de {ctr:.2f}% con solo {impressions} impresiones. Tamaño de muestra insuficiente para confianza estadística.",
+                'ranking_opportunity_page_one': "La consulta '{query}' se posiciona en promedio en {position:.1f} con {impressions} impresiones. Típicamente en página 1; pequeñas mejoras en contenido o CTR podrían generar ganancias.",
+                'ranking_opportunity_page_two': "La consulta '{query}' se posiciona en promedio en {position:.1f} con {impressions} impresiones. Alcanzar las 10 primeras posiciones aumentaría significativamente la visibilidad.",
+                'ranking_opportunity_page_three_plus': "La consulta '{query}' se posiciona en promedio en {position:.1f} con {impressions} impresiones. Se necesitan mejoras importantes para alcanzar posiciones competitivas.",
+                'insufficient_sample': "Tamaño de muestra insuficiente para confianza estadística",
+                'title_meta_causes': 'El título o meta descripción pueden no ser atractivos',
+                'intent_mismatch': 'Desajuste de intención de búsqueda entre consulta y contenido de página',
+                'low_visibility': 'Posición de clasificación más baja reduce la visibilidad',
+                'serp_features': 'Funciones SERP (fragmentos destacados, anuncios) capturan la atención',
+                'content_gap': 'Brecha de calidad o profundidad de contenido comparado con páginas mejor posicionadas',
+                'missing_keywords': 'Faltan palabras clave relevantes o cobertura semántica',
+                'backlinks': 'Autoridad de backlinks insuficiente',
+                'technical_seo': 'Problemas de SEO técnico que afectan la rastreabilidad o indexación',
+                'ux_signals': 'Señales de experiencia de usuario (velocidad de página, usabilidad móvil)',
+                'review_title': 'Revisar y optimizar la etiqueta de título para la consulta',
+                'improve_meta': 'Mejorar la meta descripción para coincidir mejor con la intención de búsqueda',
+                'analyze_competitors': 'Analizar resultados de la competencia para patrones convincentes',
+                'structured_data': 'Considerar agregar datos estructurados para mejorar la apariencia en SERP',
+                'content_gap_analysis': 'Realizar análisis de brecha de contenido contra las 3 páginas mejor posicionadas',
+                'expand_content': 'Expandir contenido para cubrir subtemas relacionados y preguntas de usuarios',
+                'internal_linking': 'Mejorar el enlazado interno a esta página',
+                'acquire_backlinks': 'Adquirir backlinks relevantes de fuentes autorizadas',
+                'optimize_speed': 'Optimizar la velocidad de página y Core Web Vitals',
+                'low_ctr_rule': "CTR < {threshold}% con impresiones >= {min_impressions}",
+                'ranking_opportunity_rule': "Posición entre {min_pos} y {max_pos} con impresiones >= {min_impressions}",
+            }
+        }
+    
+    def _get_text(self, key: str, lang: str = 'en', **kwargs) -> str:
+        """Get translated text with optional formatting."""
+        text = self.text.get(lang, self.text['en']).get(key, key)
+        if kwargs:
+            return text.format(**kwargs)
+        return text
     
     def _generate_finding_id(self) -> str:
         """Generate unique finding ID."""
         self.findings_counter += 1
         return f"FS-{self.findings_counter:04d}"
+    
+    def _normalize_query_text(self, query: str) -> str:
+        """
+        Normalize query for variant grouping.
+        
+        Removes accents, normalizes case and whitespace for comparison.
+        Preserves semantic differences.
+        
+        Args:
+            query: Original query text
+            
+        Returns:
+            Normalized query for comparison
+        """
+        if not query:
+            return ''
+        
+        # Normalize unicode (decompose accents)
+        normalized = unicodedata.normalize('NFD', query)
+        # Remove accent marks
+        normalized = ''.join(c for c in normalized if unicodedata.category(c) != 'Mn')
+        # Lowercase and normalize whitespace
+        normalized = ' '.join(normalized.lower().split())
+        
+        return normalized
+    
+    def _wilson_confidence_interval(self, clicks: float, impressions: float, confidence: float = 0.95) -> Tuple[float, float]:
+        """
+        Calculate Wilson score confidence interval for CTR.
+        
+        Args:
+            clicks: Number of clicks
+            impressions: Number of impressions
+            confidence: Confidence level (0.95 for 95%)
+            
+        Returns:
+            Tuple of (lower_bound, upper_bound) for CTR
+        """
+        if impressions == 0:
+            return (0.0, 0.0)
+        
+        # Z-score for confidence level (1.96 for 95%)
+        z = 1.96 if confidence == 0.95 else 1.645 if confidence == 0.90 else 2.576
+        
+        p = clicks / impressions
+        n = impressions
+        
+        denominator = 1 + z**2 / n
+        center = (p + z**2 / (2 * n)) / denominator
+        margin = z * math.sqrt((p * (1 - p) + z**2 / (4 * n)) / n) / denominator
+        
+        lower = max(0.0, center - margin)
+        upper = min(1.0, center + margin)
+        
+        return (lower, upper)
+    
+    def _has_sufficient_sample_size(self, impressions: float, min_threshold: float) -> bool:
+        """Check if sample size is sufficient for statistical confidence."""
+        return impressions >= min_threshold
     
     def _detect_delimiter(self, file_path: str) -> str:
         """
@@ -415,14 +554,18 @@ class FrankenSight:
         records: List[Dict[str, Any]],
         config: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
-        """Analyze GSC records for low CTR opportunities."""
+        """Analyze GSC records for low CTR opportunities with position-awareness and statistical confidence."""
         findings = []
         threshold_ctr = config['gsc_low_ctr_threshold']
         threshold_impressions = config['gsc_high_impressions_threshold']
+        min_impressions_confidence = config['min_impressions_for_ctr_confidence']
+        good_position = config['gsc_good_position_threshold']
+        lang = config.get('output_language', 'en')
         
         for record in records:
             impressions = record.get('impressions')
             ctr = record.get('ctr')
+            position = record.get('position')
             
             if impressions is None or ctr is None:
                 continue
@@ -430,42 +573,105 @@ class FrankenSight:
             if impressions >= threshold_impressions and ctr < threshold_ctr:
                 query = record.get('query', 'N/A')
                 page = record.get('page', 'N/A')
-                position = record.get('position')
+                clicks = record.get('clicks', 0)
+                
+                # Statistical confidence
+                has_sufficient_data = self._has_sufficient_sample_size(impressions, min_impressions_confidence)
+                ci_lower, ci_upper = self._wilson_confidence_interval(clicks, impressions)
+                
+                # Position-aware analysis
+                poor_ranking = position is not None and position > 10.0
+                
+                # Determine severity based on confidence and context
+                if not has_sufficient_data:
+                    severity = 'LOW'
+                elif poor_ranking:
+                    severity = 'LOW'  # Low CTR with poor ranking is expected
+                else:
+                    severity = 'MEDIUM'
+                
+                # Context-aware explanation
+                if not has_sufficient_data:
+                    explanation = self._get_text('low_ctr_explanation_insufficient_data', lang,
+                                                  query=query, ctr=ctr*100, impressions=int(impressions))
+                elif poor_ranking:
+                    explanation = self._get_text('low_ctr_explanation_poor_ranking', lang,
+                                                  query=query, impressions=int(impressions), 
+                                                  ctr=ctr*100, position=position)
+                else:
+                    explanation = self._get_text('low_ctr_explanation', lang,
+                                                  query=query, impressions=int(impressions),
+                                                  ctr=ctr*100, threshold=threshold_ctr*100)
+                
+                # Position-aware recommendations
+                recommendations = []
+                if position is not None and position <= good_position:
+                    # Good position, focus on snippet optimization
+                    recommendations.extend([
+                        self._get_text('review_title', lang),
+                        self._get_text('improve_meta', lang),
+                        self._get_text('analyze_competitors', lang),
+                        self._get_text('structured_data', lang)
+                    ])
+                elif poor_ranking:
+                    # Poor position, focus on ranking first
+                    recommendations.extend([
+                        self._get_text('content_gap_analysis', lang),
+                        self._get_text('expand_content', lang),
+                        self._get_text('acquire_backlinks', lang)
+                    ])
+                else:
+                    # Mixed approach
+                    recommendations.extend([
+                        self._get_text('review_title', lang),
+                        self._get_text('improve_meta', lang),
+                        self._get_text('content_gap_analysis', lang)
+                    ])
+                
+                # Position-aware possible causes
+                possible_causes = []
+                if position is None or position <= good_position:
+                    possible_causes.append(self._get_text('title_meta_causes', lang))
+                    possible_causes.append(self._get_text('intent_mismatch', lang))
+                    possible_causes.append(self._get_text('serp_features', lang))
+                else:
+                    possible_causes.append(self._get_text('low_visibility', lang))
+                    possible_causes.append(self._get_text('content_gap', lang))
+                    possible_causes.append(self._get_text('missing_keywords', lang))
+                
+                warnings = []
+                if not has_sufficient_data:
+                    warnings.append(self._get_text('insufficient_sample', lang))
                 
                 finding = {
                     'finding_id': self._generate_finding_id(),
                     'source': 'GSC',
                     'analysis_mode': 'LOW_CTR',
-                    'severity': 'MEDIUM',
+                    'severity': severity,
                     'query': query,
                     'page': page,
                     'metrics': {
                         'impressions': impressions,
+                        'clicks': clicks,
                         'ctr': ctr,
-                        'position': position
+                        'position': position,
+                        'ctr_confidence_interval': [ci_lower, ci_upper] if has_sufficient_data else None
                     },
-                    'rule': f"CTR < {threshold_ctr * 100}% with impressions >= {threshold_impressions}",
-                    'explanation': (
-                        f"Query '{query}' receives {int(impressions)} impressions but has a "
-                        f"CTR of only {ctr * 100:.2f}%, significantly below the {threshold_ctr * 100}% threshold."
-                    ),
-                    'possible_causes': [
-                        'Title or meta description may not be compelling',
-                        'Search intent mismatch between query and page content',
-                        'Lower ranking position reducing visibility',
-                        'SERP features (featured snippets, ads) capturing attention'
-                    ],
-                    'recommendations': [
-                        'Review and optimize title tag for the query',
-                        'Improve meta description to better match search intent',
-                        'Analyze competing results for compelling patterns',
-                        'Consider adding structured data to enhance SERP appearance'
-                    ],
+                    'rule': self._get_text('low_ctr_rule', lang, 
+                                          threshold=threshold_ctr*100, 
+                                          min_impressions=threshold_impressions),
+                    'explanation': explanation,
+                    'possible_causes': possible_causes,
+                    'recommendations': recommendations,
+                    'warnings': warnings,
                     'evidence': {
                         'threshold_ctr': threshold_ctr,
                         'threshold_impressions': threshold_impressions,
                         'observed_ctr': ctr,
-                        'observed_impressions': impressions
+                        'observed_impressions': impressions,
+                        'observed_position': position,
+                        'sufficient_sample': has_sufficient_data,
+                        'wilson_ci_95': [ci_lower, ci_upper] if has_sufficient_data else None
                     },
                     'verification_status': 'UNVERIFIED'
                 }
@@ -479,11 +685,13 @@ class FrankenSight:
         records: List[Dict[str, Any]],
         config: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
-        """Analyze GSC records for ranking improvement opportunities."""
+        """Analyze GSC records for ranking improvement opportunities with contextual positioning."""
         findings = []
         min_position = config['gsc_ranking_opportunity_min_position']
         max_position = config['gsc_ranking_opportunity_max_position']
         min_impressions = config['gsc_ranking_opportunity_min_impressions']
+        page_one_threshold = config['gsc_page_one_threshold']
+        lang = config.get('output_language', 'en')
         
         for record in records:
             position = record.get('position')
@@ -497,11 +705,56 @@ class FrankenSight:
                 page = record.get('page', 'N/A')
                 ctr = record.get('ctr')
                 
+                # Contextual positioning analysis
+                if position <= page_one_threshold:
+                    # Already on page 1 (positions 4-10)
+                    explanation = self._get_text('ranking_opportunity_page_one', lang,
+                                                  query=query, position=position, impressions=int(impressions))
+                    severity = 'MEDIUM'
+                elif position <= 20:
+                    # Page 2 (positions 11-20)
+                    explanation = self._get_text('ranking_opportunity_page_two', lang,
+                                                  query=query, position=position, impressions=int(impressions))
+                    severity = 'HIGH'
+                else:
+                    # Page 3+ (positions 21+)
+                    explanation = self._get_text('ranking_opportunity_page_three_plus', lang,
+                                                  query=query, position=position, impressions=int(impressions))
+                    severity = 'MEDIUM'
+                
+                # Context-aware recommendations
+                recommendations = []
+                if position <= page_one_threshold:
+                    # Already on page 1, incremental improvements
+                    recommendations.extend([
+                        self._get_text('review_title', lang),
+                        self._get_text('improve_meta', lang),
+                        self._get_text('expand_content', lang),
+                        self._get_text('internal_linking', lang)
+                    ])
+                else:
+                    # Need to reach page 1
+                    recommendations.extend([
+                        self._get_text('content_gap_analysis', lang),
+                        self._get_text('expand_content', lang),
+                        self._get_text('internal_linking', lang),
+                        self._get_text('acquire_backlinks', lang),
+                        self._get_text('optimize_speed', lang)
+                    ])
+                
+                possible_causes = [
+                    self._get_text('content_gap', lang),
+                    self._get_text('missing_keywords', lang),
+                    self._get_text('backlinks', lang),
+                    self._get_text('technical_seo', lang),
+                    self._get_text('ux_signals', lang)
+                ]
+                
                 finding = {
                     'finding_id': self._generate_finding_id(),
                     'source': 'GSC',
                     'analysis_mode': 'RANKING_OPPORTUNITY',
-                    'severity': 'HIGH',
+                    'severity': severity,
                     'query': query,
                     'page': page,
                     'metrics': {
@@ -509,35 +762,19 @@ class FrankenSight:
                         'impressions': impressions,
                         'ctr': ctr
                     },
-                    'rule': (
-                        f"Position between {min_position} and {max_position} "
-                        f"with impressions >= {min_impressions}"
-                    ),
-                    'explanation': (
-                        f"Query '{query}' ranks at position {position:.1f} with "
-                        f"{int(impressions)} impressions. Small improvements could yield "
-                        f"significant CTR increases by moving to page 1."
-                    ),
-                    'possible_causes': [
-                        'Content quality or depth gap compared to top-ranking pages',
-                        'Missing relevant keywords or semantic coverage',
-                        'Insufficient backlink authority',
-                        'Technical SEO issues affecting crawlability or indexing',
-                        'User experience signals (page speed, mobile usability)'
-                    ],
-                    'recommendations': [
-                        'Conduct content gap analysis against top 3 ranking pages',
-                        'Expand content to cover related subtopics and user questions',
-                        'Improve internal linking to this page',
-                        'Acquire relevant backlinks from authoritative sources',
-                        'Optimize page speed and Core Web Vitals'
-                    ],
+                    'rule': self._get_text('ranking_opportunity_rule', lang,
+                                          min_pos=min_position, max_pos=max_position,
+                                          min_impressions=min_impressions),
+                    'explanation': explanation,
+                    'possible_causes': possible_causes,
+                    'recommendations': recommendations,
                     'evidence': {
                         'min_position': min_position,
                         'max_position': max_position,
                         'min_impressions': min_impressions,
                         'observed_position': position,
-                        'observed_impressions': impressions
+                        'observed_impressions': impressions,
+                        'page_classification': 'page_1' if position <= page_one_threshold else 'page_2' if position <= 20 else 'page_3_plus'
                     },
                     'verification_status': 'UNVERIFIED'
                 }
@@ -773,6 +1010,104 @@ class FrankenSight:
         
         return findings
     
+    
+    def _group_query_variants(
+        self,
+        records: List[Dict[str, Any]],
+        config: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """
+        Group equivalent query variants and aggregate metrics.
+        
+        Normalizes case, accents, and whitespace for comparison while preserving
+        original queries. Aggregates using summed clicks/impressions, recalculated CTR,
+        and impression-weighted position.
+        
+        Args:
+            records: List of GSC records with 'query' field
+            config: Configuration dictionary
+            
+        Returns:
+            List of records with variants grouped
+        """
+        if not config.get('normalize_query_variants', False):
+            return records
+        
+        # Group records by normalized query
+        variant_groups = {}
+        
+        for record in records:
+            query = record.get('query')
+            if not query:
+                continue
+            
+            normalized = self._normalize_query_text(query)
+            
+            if normalized not in variant_groups:
+                variant_groups[normalized] = []
+            
+            variant_groups[normalized].append(record)
+        
+        # Aggregate each group
+        aggregated_records = []
+        
+        for normalized, group in variant_groups.items():
+            if len(group) == 1:
+                # Single variant, keep as-is
+                aggregated_records.append(group[0])
+            else:
+                # Multiple variants, aggregate
+                total_clicks = 0
+                total_impressions = 0
+                
+                for r in group:
+                    clicks = r.get('clicks')
+                    impressions = r.get('impressions')
+                    if clicks is not None:
+                        total_clicks += clicks
+                    if impressions is not None:
+                        total_impressions += impressions
+                
+                # Recalculate CTR from aggregated data
+                aggregated_ctr = total_clicks / total_impressions if total_impressions > 0 else 0.0
+                
+                # Impression-weighted average position
+                position_values = [(r.get('position', 0), r.get('impressions', 0)) 
+                                   for r in group 
+                                   if r.get('position') is not None and r.get('impressions') is not None]
+                
+                if position_values:
+                    total_weighted = sum(pos * imp for pos, imp in position_values)
+                    total_weight = sum(imp for _, imp in position_values)
+                    aggregated_position = total_weighted / total_weight if total_weight > 0 else None
+                else:
+                    aggregated_position = None
+                
+                # Keep the most common original query (or first one)
+                original_queries = [r.get('query') for r in group if r.get('query')]
+                if original_queries:
+                    primary_query = max(set(original_queries), key=original_queries.count)
+                else:
+                    primary_query = group[0].get('query', 'N/A')
+                
+                # Use page from first record (variants typically share same page)
+                primary_page = group[0].get('page')
+                
+                aggregated_record = {
+                    'query': primary_query,
+                    'page': primary_page,
+                    'clicks': total_clicks,
+                    'impressions': total_impressions,
+                    'ctr': aggregated_ctr,
+                    'position': aggregated_position,
+                    '_variants': [r.get('query') for r in group],
+                    '_variant_count': len(group)
+                }
+                
+                aggregated_records.append(aggregated_record)
+        
+        return aggregated_records
+    
     def analyze_records(
         self,
         records: List[Dict[str, Any]],
@@ -803,6 +1138,10 @@ class FrankenSight:
         warnings = []
         
         if source == 'GSC':
+            # Apply query variant grouping if enabled
+            if analysis_config.get('normalize_query_variants', False):
+                records = self._group_query_variants(records, analysis_config)
+            
             # GSC analysis modes
             findings.extend(self._analyze_gsc_low_ctr(records, analysis_config))
             findings.extend(self._analyze_gsc_ranking_opportunities(records, analysis_config))
@@ -1536,6 +1875,336 @@ incomplete query 2,
         assert result['summary']['reasoning_method'] == 'DETERMINISTIC'
         
         print("[OK] Demo 10 passed - Autonomous agent integration validated")
+        
+        # Demo 11: Position-aware CTR analysis
+        print("\n[DEMO 11] Position-aware CTR analysis")
+        print("-" * 80)
+        
+        gsc_position_aware = """Query,Clicks,Impressions,CTR,Position
+low ctr good position,5,1000,0.5%,2.3
+low ctr poor position,3,500,0.6%,15.7
+sufficient impressions,8,120,6.67%,5.0
+"""
+        
+        temp_position = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.csv', delete=False, encoding='utf-8'
+        )
+        temp_position.write(gsc_position_aware)
+        temp_position.close()
+        temp_files.append(temp_position.name)
+        
+        result = frankensight.analyze_csv(temp_position.name)
+        
+        low_ctr_findings = [f for f in result['findings'] if f['analysis_mode'] == 'LOW_CTR']
+        
+        print(f"Low CTR findings: {len(low_ctr_findings)}")
+        
+        # Should detect low CTR with good position (MEDIUM severity)
+        good_pos_findings = [f for f in low_ctr_findings 
+                             if f.get('metrics', {}).get('position', 999) < 5.0]
+        # Should detect low CTR with poor position (LOW severity)
+        poor_pos_findings = [f for f in low_ctr_findings 
+                            if f.get('metrics', {}).get('position', 0) > 10.0]
+        
+        print(f"Low CTR with good position (should be actionable): {len(good_pos_findings)}")
+        print(f"Low CTR with poor position (expected behavior): {len(poor_pos_findings)}")
+        
+        if good_pos_findings:
+            print(f"  Good position finding severity: {good_pos_findings[0]['severity']}")
+            assert good_pos_findings[0]['severity'] in ('MEDIUM', 'LOW'), "Good position with low CTR should not be HIGH"
+        
+        if poor_pos_findings:
+            print(f"  Poor position finding severity: {poor_pos_findings[0]['severity']}")
+            assert poor_pos_findings[0]['severity'] == 'LOW', "Poor position with low CTR should be LOW severity"
+            assert 'visibility' in poor_pos_findings[0]['explanation'].lower() or 'ranking' in poor_pos_findings[0]['explanation'].lower()
+        
+        print("[OK] Demo 11 passed - Position-aware CTR analysis working")
+        
+        # Demo 12: Statistical confidence intervals
+        print("\n[DEMO 12] Statistical confidence with Wilson intervals")
+        print("-" * 80)
+        
+        # Test Wilson confidence interval calculation directly
+        # Known case: 2 clicks, 100 impressions, 95% confidence
+        ci_lower, ci_upper = frankensight._wilson_confidence_interval(2, 100, 0.95)
+        print(f"Wilson CI test (2 clicks, 100 impressions, 95%): [{ci_lower:.4f}, {ci_upper:.4f}]")
+        
+        # Verify numerical correctness
+        # For 2/100 with 95% CI, Wilson interval should be approximately [0.0055, 0.070]
+        assert 0.004 < ci_lower < 0.008, f"Lower bound should be ~0.0055, got {ci_lower}"
+        assert 0.065 < ci_upper < 0.075, f"Upper bound should be ~0.070, got {ci_upper}"
+        print("  ✓ Wilson CI calculation numerically correct")
+        
+        # Test sample size classification with actual threshold (100)
+        min_threshold = DEFAULT_CONFIG['min_impressions_for_ctr_confidence']
+        
+        insufficient_80 = frankensight._has_sufficient_sample_size(80, min_threshold)
+        sufficient_100 = frankensight._has_sufficient_sample_size(100, min_threshold)
+        sufficient_120 = frankensight._has_sufficient_sample_size(120, min_threshold)
+        
+        assert insufficient_80 == False, "80 impressions should be insufficient (< 100)"
+        assert sufficient_100 == True, "100 impressions should be sufficient (>= 100)"
+        assert sufficient_120 == True, "120 impressions should be sufficient (>= 100)"
+        
+        print(f"  Sample size threshold: {min_threshold} impressions")
+        print(f"  80 impressions: {'insufficient' if not insufficient_80 else 'sufficient'}")
+        print(f"  100 impressions: {'sufficient' if sufficient_100 else 'insufficient'}")
+        print(f"  120 impressions: {'sufficient' if sufficient_120 else 'insufficient'}")
+        
+        # Test that insufficient samples get LOW severity (not HIGH)
+        gsc_insufficient = """Query,Clicks,Impressions,CTR,Position
+insufficient sample,1,80,1.25%,3.5
+"""
+        
+        temp_insufficient = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.csv', delete=False, encoding='utf-8'
+        )
+        temp_insufficient.write(gsc_insufficient)
+        temp_insufficient.close()
+        temp_files.append(temp_insufficient.name)
+        
+        result_insufficient = frankensight.analyze_csv(temp_insufficient.name)
+        low_ctr_findings = [f for f in result_insufficient['findings'] if f['analysis_mode'] == 'LOW_CTR']
+        
+        if low_ctr_findings:
+            finding = low_ctr_findings[0]
+            print(f"\n  Insufficient sample finding:")
+            print(f"    Impressions: {finding['metrics']['impressions']}")
+            print(f"    Severity: {finding['severity']}")
+            print(f"    Warnings: {finding.get('warnings', [])}")
+            
+            assert finding['severity'] != 'HIGH', "Insufficient sample should not be HIGH severity"
+            assert finding['severity'] == 'LOW', "Insufficient sample should be LOW severity"
+            assert finding.get('warnings'), "Should have warnings"
+            assert any('insufficient' in w.lower() for w in finding.get('warnings', [])), \
+                "Should warn about insufficient sample"
+        
+        # Test sufficient sample with CI calculation
+        gsc_sufficient = """Query,Clicks,Impressions,CTR,Position
+sufficient sample,2,150,1.33%,4.0
+"""
+        
+        temp_sufficient = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.csv', delete=False, encoding='utf-8'
+        )
+        temp_sufficient.write(gsc_sufficient)
+        temp_sufficient.close()
+        temp_files.append(temp_sufficient.name)
+        
+        result_sufficient = frankensight.analyze_csv(temp_sufficient.name)
+        sufficient_findings = [f for f in result_sufficient['findings'] if f['analysis_mode'] == 'LOW_CTR']
+        
+        if sufficient_findings:
+            finding = sufficient_findings[0]
+            ci = finding['metrics'].get('ctr_confidence_interval')
+            print(f"\n  Sufficient sample finding:")
+            print(f"    Impressions: {finding['metrics']['impressions']}")
+            print(f"    Severity: {finding['severity']}")
+            print(f"    CI calculated: {ci is not None}")
+            if ci:
+                print(f"    CI range: [{ci[0]:.4f}, {ci[1]:.4f}]")
+            
+            assert ci is not None, "Should calculate CI for sufficient sample"
+            assert len(ci) == 2, "CI should be [lower, upper]"
+            assert 0 <= ci[0] < ci[1] <= 1, "CI bounds should be valid probabilities"
+        
+        print("\n[OK] Demo 12 passed - Statistical confidence implemented")
+        
+        # Demo 13: Contextual ranking (position 9.67)
+        print("\n[DEMO 13] Contextual ranking opportunities (position 9.67)")
+        print("-" * 80)
+        
+        gsc_position_9 = """Query,Impressions,Position
+position 9 query,850,9.67
+position 15 query,650,15.2
+position 5 query,500,5.3
+"""
+        
+        temp_pos_9 = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.csv', delete=False, encoding='utf-8'
+        )
+        temp_pos_9.write(gsc_position_9)
+        temp_pos_9.close()
+        temp_files.append(temp_pos_9.name)
+        
+        result = frankensight.analyze_csv(temp_pos_9.name)
+        
+        ranking_findings = [f for f in result['findings'] 
+                           if f['analysis_mode'] == 'RANKING_OPPORTUNITY']
+        
+        print(f"Ranking opportunity findings: {len(ranking_findings)}")
+        
+        # Find position 9.67 finding
+        pos_9_findings = [f for f in ranking_findings 
+                         if 9.0 <= f.get('metrics', {}).get('position', 0) <= 10.0]
+        
+        if pos_9_findings:
+            finding = pos_9_findings[0]
+            explanation = finding['explanation'].lower()
+            print(f"Position 9.67 explanation: {finding['explanation'][:100]}...")
+            
+            # Should mention "average position" and "typically on page 1"
+            assert 'average position' in explanation, "Should use 'average position' terminology"
+            assert 'typically' in explanation or 'typical' in explanation, \
+                "Should indicate typical page placement, not guarantee"
+            
+            # Should be MEDIUM severity (not HIGH) since typically on page 1
+            assert finding['severity'] == 'MEDIUM', "Position 9.67 should be MEDIUM severity"
+            
+            # Check page classification
+            classification = finding['evidence'].get('page_classification')
+            print(f"  Page classification: {classification}")
+            assert classification == 'page_1', "Position 9.67 should be classified as page_1"
+        else:
+            print("  Warning: No position ~9.67 finding generated (may be outside threshold)")
+        
+        # Position 15 should suggest reaching top 10
+        pos_15_findings = [f for f in ranking_findings 
+                          if 11 <= f.get('metrics', {}).get('position', 0) <= 20]
+        
+        if pos_15_findings:
+            finding = pos_15_findings[0]
+            explanation = finding['explanation'].lower()
+            print(f"Position 15 explanation: {finding['explanation'][:100]}...")
+            
+            # Should mention reaching top 10 (not "page 1" guarantee)
+            assert 'top 10' in explanation or 'average position' in explanation, \
+                "Position 15 should suggest reaching top 10"
+            
+            # Should be HIGH severity
+            assert finding['severity'] == 'HIGH', "Position 15 should be HIGH severity"
+        
+        print("[OK] Demo 13 passed - Contextual position analysis working")
+        
+        # Demo 14: Bilingual output (Spanish)
+        print("\n[DEMO 14] Bilingual reporting (Spanish)")
+        print("-" * 80)
+        
+        gsc_bilingual = """Query,Clicks,Impressions,CTR,Position
+consulta ejemplo,5,1200,0.42%,3.5
+"""
+        
+        temp_bilingual = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.csv', delete=False, encoding='utf-8'
+        )
+        temp_bilingual.write(gsc_bilingual)
+        temp_bilingual.close()
+        temp_files.append(temp_bilingual.name)
+        
+        # Analyze with Spanish output
+        result_es = frankensight.analyze_csv(
+            temp_bilingual.name,
+            config={'output_language': 'es'}
+        )
+        
+        # Analyze with English output (default)
+        result_en = frankensight.analyze_csv(
+            temp_bilingual.name,
+            config={'output_language': 'en'}
+        )
+        
+        print(f"Spanish findings: {result_es['summary']['findings_count']}")
+        print(f"English findings: {result_en['summary']['findings_count']}")
+        
+        if result_es['findings']:
+            finding_es = result_es['findings'][0]
+            finding_en = result_en['findings'][0]
+            
+            print(f"Spanish explanation: {finding_es['explanation'][:80]}...")
+            print(f"English explanation: {finding_en['explanation'][:80]}...")
+            
+            # Check Spanish content
+            assert 'impresiones' in finding_es['explanation'].lower() or \
+                   'posición' in finding_es['explanation'].lower() or \
+                   'ctr' in finding_es['explanation'].lower(), \
+                   "Spanish output should contain Spanish terms"
+            
+            # Check field names are preserved (machine-readable)
+            assert finding_es['analysis_mode'] == 'LOW_CTR', "Field names should be in English"
+            assert finding_es['source'] == 'GSC', "Field names should be in English"
+            
+            # Check recommendations are translated
+            if finding_es['recommendations']:
+                rec_es = finding_es['recommendations'][0].lower()
+                rec_en = finding_en['recommendations'][0].lower()
+                assert rec_es != rec_en, "Recommendations should be translated"
+                print(f"Spanish recommendation: {finding_es['recommendations'][0][:60]}...")
+        
+        print("[OK] Demo 14 passed - Bilingual output working")
+        
+        # Demo 15: Query variant grouping
+        print("\n[DEMO 15] Query variant grouping")
+        print("-" * 80)
+        
+        # Test _group_query_variants() directly with known data
+        raw_records = [
+            {'query': 'SEO Tips', 'page': '/seo', 'clicks': 10.0, 'impressions': 500.0, 'ctr': 0.02, 'position': 5.5},
+            {'query': 'seo tips', 'page': '/seo', 'clicks': 15.0, 'impressions': 600.0, 'ctr': 0.025, 'position': 6.0},
+            {'query': 'SEO  TIPS', 'page': '/seo', 'clicks': 5.0, 'impressions': 200.0, 'ctr': 0.025, 'position': 5.8},
+            {'query': 'different query', 'page': '/other', 'clicks': 20.0, 'impressions': 300.0, 'ctr': 0.0667, 'position': 3.0}
+        ]
+        
+        config_with_grouping = {**DEFAULT_CONFIG, 'normalize_query_variants': True}
+        
+        grouped_records = frankensight._group_query_variants(raw_records, config_with_grouping)
+        
+        print(f"Records before grouping: {len(raw_records)}")
+        print(f"Records after grouping: {len(grouped_records)}")
+        
+        assert len(grouped_records) == 2, "Should group 3 variants into 1, leaving 2 total records"
+        
+        # Find the grouped "seo tips" record
+        seo_grouped = [r for r in grouped_records if 'seo' in r.get('query', '').lower()]
+        different_query = [r for r in grouped_records if 'different' in r.get('query', '').lower()]
+        
+        assert len(seo_grouped) == 1, "Should have exactly 1 grouped SEO Tips record"
+        assert len(different_query) == 1, "Should preserve unrelated query separately"
+        
+        grouped = seo_grouped[0]
+        
+        # Test all four aggregated metrics
+        expected_clicks = 10.0 + 15.0 + 5.0  # = 30
+        expected_impressions = 500.0 + 600.0 + 200.0  # = 1300
+        expected_ctr = expected_clicks / expected_impressions  # = 30/1300 ≈ 0.02308
+        # Weighted position: (5.5*500 + 6.0*600 + 5.8*200) / 1300 = 7510 / 1300 ≈ 5.777
+        expected_position_numerator = 5.5*500 + 6.0*600 + 5.8*200  # = 7510
+        expected_position = expected_position_numerator / expected_impressions  # ≈ 5.777
+        
+        print(f"\nGrouped record for 'SEO Tips' variants:")
+        print(f"  Query: {grouped['query']}")
+        print(f"  Clicks: {grouped['clicks']} (expected: {expected_clicks})")
+        print(f"  Impressions: {grouped['impressions']} (expected: {expected_impressions})")
+        print(f"  CTR: {grouped['ctr']:.5f} (expected: {expected_ctr:.5f})")
+        print(f"  Weighted position: {grouped['position']:.3f} (expected: {expected_position:.3f})")
+        print(f"  Variant count: {grouped.get('_variant_count')}")
+        
+        # Assert all four metrics
+        assert grouped['clicks'] == expected_clicks, \
+            f"Clicks should sum to {expected_clicks}, got {grouped['clicks']}"
+        assert grouped['impressions'] == expected_impressions, \
+            f"Impressions should sum to {expected_impressions}, got {grouped['impressions']}"
+        assert abs(grouped['ctr'] - expected_ctr) < 0.00001, \
+            f"CTR should be recalculated as {expected_ctr:.5f}, got {grouped['ctr']:.5f}"
+        assert abs(grouped['position'] - expected_position) < 0.001, \
+            f"Position should be weighted to {expected_position:.3f}, got {grouped['position']:.3f}"
+        
+        # Verify original queries preserved
+        variants = grouped.get('_variants', [])
+        print(f"  Original variants: {variants}")
+        assert len(variants) == 3, "Should preserve 3 original query variants"
+        assert 'SEO Tips' in variants and 'seo tips' in variants and 'SEO  TIPS' in variants, \
+            "Should preserve all original query forms"
+        
+        # Verify unrelated query remains separate
+        separate = different_query[0]
+        print(f"\nSeparate record:")
+        print(f"  Query: {separate['query']}")
+        print(f"  Clicks: {separate['clicks']}")
+        print(f"  Impressions: {separate['impressions']}")
+        assert separate['clicks'] == 20.0, "Unrelated query should not be aggregated"
+        assert separate.get('_variant_count') is None, "Single queries should not have variant metadata"
+        
+        print("\n[OK] Demo 15 passed - Query variant grouping working")
         
         print("\n" + "=" * 80)
         print("All demonstrations completed successfully")
