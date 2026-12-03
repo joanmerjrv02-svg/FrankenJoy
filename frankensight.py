@@ -1033,25 +1033,38 @@ class FrankenSight:
         if not config.get('normalize_query_variants', False):
             return records
         
-        # Group records by normalized query
+        # Group records by (normalized query, page) so variants are merged only
+        # within the same URL. Different URLs stay separate, which keeps them
+        # visible to cannibalization analysis and avoids cross-page metric merging.
+        # Records without a query (page-level rows) are passed through unchanged.
+        # 'ordered' keeps first-occurrence order for deterministic output.
         variant_groups = {}
+        ordered = []
         
         for record in records:
             query = record.get('query')
             if not query:
+                # Page-only record: preserve as-is with its metrics
+                ordered.append(('record', record))
                 continue
             
             normalized = self._normalize_query_text(query)
+            group_key = (normalized, record.get('page'))
             
-            if normalized not in variant_groups:
-                variant_groups[normalized] = []
+            if group_key not in variant_groups:
+                variant_groups[group_key] = []
+                ordered.append(('group', group_key))
             
-            variant_groups[normalized].append(record)
+            variant_groups[group_key].append(record)
         
         # Aggregate each group
         aggregated_records = []
         
-        for normalized, group in variant_groups.items():
+        for kind, item in ordered:
+            if kind == 'record':
+                aggregated_records.append(item)
+                continue
+            group = variant_groups[item]
             if len(group) == 1:
                 # Single variant, keep as-is
                 aggregated_records.append(group[0])
@@ -1083,14 +1096,16 @@ class FrankenSight:
                 else:
                     aggregated_position = None
                 
-                # Keep the most common original query (or first one)
+                # Keep the most common original query; ties resolve to the first
+                # occurrence. dict.fromkeys preserves first-seen order and max()
+                # returns the first maximal element, so the result is deterministic.
                 original_queries = [r.get('query') for r in group if r.get('query')]
                 if original_queries:
-                    primary_query = max(set(original_queries), key=original_queries.count)
+                    primary_query = max(dict.fromkeys(original_queries), key=original_queries.count)
                 else:
                     primary_query = group[0].get('query', 'N/A')
                 
-                # Use page from first record (variants typically share same page)
+                # All records in the group share the same page (part of group key)
                 primary_page = group[0].get('page')
                 
                 aggregated_record = {
@@ -2205,6 +2220,70 @@ consulta ejemplo,5,1200,0.42%,3.5
         assert separate.get('_variant_count') is None, "Single queries should not have variant metadata"
         
         print("\n[OK] Demo 15 passed - Query variant grouping working")
+        
+        def _totals(rows):
+            return (sum(r.get('clicks') or 0 for r in rows),
+                    sum(r.get('impressions') or 0 for r in rows))
+        
+        # Demo 16: Regression - deterministic representative selection
+        print("\n[DEMO 16] Regression: deterministic representative query")
+        print("-" * 80)
+        tie_records = [
+            {'query': 'Zeta Query', 'page': '/z', 'clicks': 1.0, 'impressions': 100.0, 'ctr': 0.01, 'position': 4.0},
+            {'query': 'zeta query', 'page': '/z', 'clicks': 2.0, 'impressions': 100.0, 'ctr': 0.02, 'position': 5.0},
+            {'query': 'ZETA QUERY', 'page': '/z', 'clicks': 3.0, 'impressions': 100.0, 'ctr': 0.03, 'position': 6.0},
+        ]
+        freq_records = tie_records + [
+            {'query': 'zeta query', 'page': '/z', 'clicks': 4.0, 'impressions': 100.0, 'ctr': 0.04, 'position': 7.0},
+        ]
+        tie_results = {frankensight._group_query_variants(tie_records, config_with_grouping)[0]['query']
+                       for _ in range(20)}
+        freq_result = frankensight._group_query_variants(freq_records, config_with_grouping)[0]['query']
+        print(f"  Tie representative(s): {tie_results}")
+        print(f"  Most frequent representative: {freq_result}")
+        assert tie_results == {'Zeta Query'}, "Ties must resolve to the first occurrence"
+        assert freq_result == 'zeta query', "Most frequent original query must be kept"
+        assert _totals(frankensight._group_query_variants(freq_records, config_with_grouping)) == _totals(freq_records), \
+            "Clicks/impressions must be conserved"
+        print("[OK] Demo 16 passed - Deterministic representative selection")
+        
+        # Demo 17: Regression - page-only records preserved
+        print("\n[DEMO 17] Regression: page-only records preserved")
+        print("-" * 80)
+        page_records = [
+            {'page': '/landing', 'clicks': 40.0, 'impressions': 900.0, 'ctr': 0.0444, 'position': 3.2},
+            {'query': None, 'page': '/blog', 'clicks': 7.0, 'impressions': 350.0, 'ctr': 0.02, 'position': 8.1},
+            {'query': 'seo tips', 'page': '/seo', 'clicks': 5.0, 'impressions': 100.0, 'ctr': 0.05, 'position': 4.0},
+        ]
+        grouped_pages = frankensight._group_query_variants(page_records, config_with_grouping)
+        print(f"  Records before: {len(page_records)}, after: {len(grouped_pages)}")
+        assert len(grouped_pages) == 3, "Page-only records must not be discarded"
+        assert page_records[0] in grouped_pages and page_records[1] in grouped_pages, \
+            "Page-only records and their metrics must be preserved"
+        assert _totals(grouped_pages) == _totals(page_records), "Clicks/impressions must be conserved"
+        print("[OK] Demo 17 passed - Page-only records preserved")
+        
+        # Demo 18: Regression - query-page relationships preserved
+        print("\n[DEMO 18] Regression: same query on two URLs stays eligible for cannibalization")
+        print("-" * 80)
+        cannibal_records = [
+            {'query': 'best running shoes', 'page': '/shoes-a', 'clicks': 20.0, 'impressions': 800.0, 'ctr': 0.025, 'position': 4.0},
+            {'query': 'Best Running Shoes', 'page': '/shoes-a', 'clicks': 5.0, 'impressions': 200.0, 'ctr': 0.025, 'position': 5.0},
+            {'query': 'best running shoes', 'page': '/shoes-b', 'clicks': 10.0, 'impressions': 600.0, 'ctr': 0.0167, 'position': 7.0},
+        ]
+        grouped_cannibal = frankensight._group_query_variants(cannibal_records, config_with_grouping)
+        pages_seen = sorted(r['page'] for r in grouped_cannibal)
+        print(f"  Grouped pages: {pages_seen}")
+        assert pages_seen == ['/shoes-a', '/shoes-b'], "Records on different URLs must not be merged"
+        shoes_a = [r for r in grouped_cannibal if r['page'] == '/shoes-a'][0]
+        assert shoes_a['clicks'] == 25.0 and shoes_a['impressions'] == 1000.0, \
+            "Variants within the same page must be aggregated"
+        assert _totals(grouped_cannibal) == _totals(cannibal_records), \
+            "Clicks/impressions must be conserved (no loss, no double-counting)"
+        cannibal_findings = frankensight._analyze_gsc_cannibalization(grouped_cannibal, config_with_grouping)
+        print(f"  Cannibalization findings: {len(cannibal_findings)}")
+        assert len(cannibal_findings) == 1, "Query on two URLs must remain eligible for cannibalization"
+        print("[OK] Demo 18 passed - Query-page relationships preserved")
         
         print("\n" + "=" * 80)
         print("All demonstrations completed successfully")
