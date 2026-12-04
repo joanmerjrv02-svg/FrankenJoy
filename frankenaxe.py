@@ -18,6 +18,7 @@ import html
 import os
 import re
 import tempfile
+import unicodedata
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -37,9 +38,10 @@ class FrankenAxeError(Exception):
 
 
 def _text(value, name: str, limit: int) -> str:
+    """NFC: 'i' + U+0301 and the precomposed 'í' become the same string (accents are kept, never stripped)."""
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise FrankenAxeError(f'INVALID_{name.upper()}')
-    return ' '.join(value.split())
+    return ' '.join(unicodedata.normalize('NFC', value).split())
 
 
 def _target(output_dir: str, slug: str, suffix: str) -> str:
@@ -55,10 +57,60 @@ def _target(output_dir: str, slug: str, suffix: str) -> str:
         raise FrankenAxeError('PATH_OUTSIDE_OUTPUT_DIR')
     return path
 
-def _font(font_path: Optional[str], size: int):
-    if font_path:
-        return ImageFont.truetype(font_path, size)
-    return ImageFont.load_default(size=size)   # Pillow >= 10.1 ships a scalable default font
+# Pillow's embedded default font (Aileron, Pillow >= 10.1) only covers ASCII: 'í', 'ñ', '¿'... render as the
+# .notdef box. Fonts are therefore resolved in this documented order, and the first one that has a glyph for
+# every character is used: explicit font_path (never replaced), $FRANKENAXE_FONT, common system Unicode fonts
+# (Linux DejaVu/Liberation/Noto, Windows Segoe UI/Arial, macOS Arial/Helvetica), and Pillow's default last.
+FONT_ENV = 'FRANKENAXE_FONT'
+SYSTEM_FONTS = ('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/usr/share/fonts/dejavu/DejaVuSans.ttf',
+                '/usr/share/fonts/TTF/DejaVuSans.ttf', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+                '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
+                os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts', 'segoeui.ttf'),
+                os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts', 'arial.ttf'),
+                '/System/Library/Fonts/Supplemental/Arial.ttf', '/Library/Fonts/Arial.ttf',
+                '/System/Library/Fonts/Helvetica.ttc')
+NOTDEF_PROBE = '\U0010FFFD'   # private-use plane 16 code point: no font maps it, so it yields .notdef
+
+
+def missing_glyphs(font, text: str) -> List[str]:
+    """Characters the font would draw as .notdef (or not at all). Whitespace is exempt."""
+    def mask(ch):
+        m = font.getmask(ch)
+        return m.size, bytes(m)
+    notdef = mask(NOTDEF_PROBE)
+    missing = []
+    for ch in sorted(set(text)):
+        if ch.isspace():
+            continue
+        m = mask(ch)
+        if m == notdef or not any(m[1]):
+            missing.append(f'U+{ord(ch):04X}')
+    return missing
+
+
+def _load(path: Optional[str], size: int):
+    return ImageFont.truetype(path, size) if path else ImageFont.load_default(size=size)
+
+
+def _resolve_font(font_path: Optional[str], text: str) -> Optional[str]:
+    """Path (None = Pillow default) of the first font covering every glyph of text; explicit paths are not replaced."""
+    candidates = [font_path] if font_path else [os.environ.get(FONT_ENV)] + list(SYSTEM_FONTS) + [None]
+    loaded = False
+    for path in candidates:
+        if path is not None and (not path or not os.path.isfile(path)):
+            continue
+        try:
+            font = _load(path, 64)
+        except OSError:
+            continue
+        loaded = True
+        if not missing_glyphs(font, text):
+            return path
+    raise FrankenAxeError('UNSUPPORTED_GLYPHS' if loaded else 'FONT_UNAVAILABLE')
+
+
+def _font(font_path: Optional[str], size: int, text: str = ''):
+    return _load(_resolve_font(font_path, text), size)
 
 
 def wrap_text(draw, text: str, font, max_width: int, max_lines: int) -> List[str]:
@@ -122,12 +174,14 @@ def og_image(title: str, slug: str, output_dir: str, subtitle: Optional[str] = N
     except (ValueError, AttributeError, TypeError):
         raise FrankenAxeError('INVALID_COLOR') from None
     path = _target(output_dir, slug, '.png')
+    # Glyph coverage is checked before anything is drawn or written ('…' may be added by wrapping).
+    font_file = _resolve_font(font_path, title + (subtitle or '') + '…')
     image = Image.new('RGB', (WIDTH, HEIGHT), bg[:3])
     draw = ImageDraw.Draw(image)
     draw.rectangle([0, 0, WIDTH, 12], fill=ac[:3])
     box = WIDTH - 2 * MARGIN
     for size in (64, 56, 48, 40):
-        font = _font(font_path, size)
+        font = _load(font_file, size)
         lines = wrap_text(draw, title, font, box, 4)
         if len(lines) * size * 1.25 <= HEIGHT - 2 * MARGIN - (90 if subtitle else 0) or size == 40:
             break
@@ -136,14 +190,15 @@ def og_image(title: str, slug: str, output_dir: str, subtitle: Optional[str] = N
         draw.text((MARGIN, y), line, font=font, fill=fg[:3])
         y += int(size * 1.25)
     if subtitle:
-        small = _font(font_path, 32)
+        small = _load(font_file, 32)
         sub_lines = wrap_text(draw, subtitle, small, box, 2)
         y = HEIGHT - MARGIN - 40 * len(sub_lines)
         for line in sub_lines:
             draw.text((MARGIN, y), line, font=small, fill=ac[:3])
             y += 40
     _save_png(image, path, overwrite)
-    return {'path': path, 'width': WIDTH, 'height': HEIGHT, 'title_lines': lines, 'title_font_size': size}
+    return {'path': path, 'width': WIDTH, 'height': HEIGHT, 'title_lines': lines, 'title_font_size': size,
+            'font': ' '.join(font.getname()), 'glyph_check': 'ALL_GLYPHS_PRESENT'}
 
 
 def og_meta_tags(title: str, description: str, page_url: str, image_url: str, image_alt: str,
@@ -300,6 +355,66 @@ def _tests() -> int:
                             ([{'claim': 'Dato', 'source': 'bad'}], {'bad': {'title': 'T', 'url': 'ftp://x'}})):
             out = quotable_tldr('Rosas', facts, refs)
             assert out['status'] == 'INSUFFICIENT_EVIDENCE' and out['text'] is None and out['facts_used'] == 0, out
+
+    SPANISH = 'á é í ó ú Á É Í Ó Ú ñ Ñ ü Ü ¿ ¡'
+
+    def glyph_pixels(font, ch):
+        """Actual rasterized glyph (what draw.text paints), not just 'a PNG was produced'."""
+        im = Image.new('L', (160, 160), 0)
+        ImageDraw.Draw(im).text((20, 10), ch, font=font, fill=255)
+        return im.tobytes()
+
+    @test('7 root cause reproduced and "San Valentín" rendered with a real í glyph')
+    def _t7():
+        assert missing_glyphs(ImageFont.load_default(size=64), 'í') == ['U+00ED'], 'Pillow default unexpectedly covers í'
+        out = og_image('Rosas rojas para San Valentín', 'valentin', base)
+        font = _load(_resolve_font(None, 'í'), 64)
+        assert out['glyph_check'] == 'ALL_GLYPHS_PRESENT' and not missing_glyphs(font, 'Rosas rojas para San Valentín')
+        accent, notdef, plain = glyph_pixels(font, 'í'), glyph_pixels(font, NOTDEF_PROBE), glyph_pixels(font, 'i')
+        assert accent != notdef and accent != plain, 'í is drawn as a box or without its accent'
+        ascii_out = og_image('Rosas rojas para San Valentin', 'valentin-ascii', base)
+        with Image.open(out['path']) as a, Image.open(ascii_out['path']) as b:
+            assert a.tobytes() != b.tobytes(), 'the accent does not reach the PNG'
+
+    @test('8 Spanish accents, ñ, Ñ, ü, Ü, ¿ and ¡ have real glyphs')
+    def _t8():
+        font = _load(_resolve_font(None, SPANISH), 64)
+        assert missing_glyphs(font, SPANISH) == []
+        notdef = glyph_pixels(font, NOTDEF_PROBE)
+        for ch, base_ch in zip('áéíóúÁÉÍÓÚñÑüÜ¿¡', 'aeiouAEIOUnNuU?!'):
+            pixels = glyph_pixels(font, ch)
+            assert pixels != notdef and pixels != glyph_pixels(font, base_ch), (ch, 'box or missing diacritic')
+        assert og_image(SPANISH, 'acentos', base)['glyph_check'] == 'ALL_GLYPHS_PRESENT'
+
+    @test('9 composed and decomposed input render identically (NFC)')
+    def _t9():
+        composed, decomposed = 'San Valentín, Año, Pingüino', 'San Valenti\u0301n, An\u0303o, Pingu\u0308ino'
+        assert composed != decomposed and unicodedata.normalize('NFC', decomposed) == composed
+        a, b = og_image(composed, 'nfc-a', base), og_image(decomposed, 'nfc-b', base)
+        assert a['title_lines'] == b['title_lines'] == [composed], (a['title_lines'], b['title_lines'])
+        with Image.open(a['path']) as ia, Image.open(b['path']) as ib:
+            assert ia.tobytes() == ib.tobytes(), 'decomposed input rendered differently'
+
+    @test('10 unsupported glyphs raise a controlled error and write nothing')
+    def _t10():
+        before = sorted(os.listdir(base))
+        for title in ('Rosas ' + NOTDEF_PROBE, 'Rosas \U00013000'):   # private use; Egyptian hieroglyph
+            try:
+                og_image(title, 'sin-glifo', base)
+                raise AssertionError('missing glyph was rendered silently')
+            except FrankenAxeError as exc:
+                assert exc.category == 'UNSUPPORTED_GLYPHS', exc.category
+        try:
+            og_image('San Valentín', 'fuente-ascii', base, font_path=os.path.join(base, 'no-such-font.ttf'))
+            raise AssertionError('missing explicit font accepted')
+        except FrankenAxeError as exc:
+            assert exc.category == 'FONT_UNAVAILABLE', exc.category
+        assert sorted(os.listdir(base)) == before, 'a file was written despite the error'
+
+    @test('11 HTML metadata keeps the same NFC text')
+    def _t11():
+        tags = og_meta_tags('San Valenti\u0301n', 'Rosas ¿y tulipanes? ¡Sí!', 'https://a.co/x', 'https://a.co/i.png', 'Ramo ñ')
+        assert 'San Valentín' in tags and '¿y tulipanes? ¡Sí!' in tags and 'Valenti\u0301n' not in tags
 
     shutil.rmtree(base, ignore_errors=True)
     for name, status, detail in results:
