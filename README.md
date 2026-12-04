@@ -8,6 +8,28 @@ FrankenJoy asks a simple question: **What if artificial intelligence knew when n
 
 Instead of sending every task to a language model, FrankenJoy combines deterministic rules, Bayesian reasoning, and multi-model LLM fallback with evidence collection, verification, persistent memory, and auditable decisions.
 
+## Live demo and judge evaluation
+
+- **Hosted demo:** https://frankenjoy.aimandjoy.org/
+- **Source code:** https://github.com/joanmerjrv02-svg/FrankenJoy
+
+No personal API key is needed to try the hosted demo. Please use synthetic examples only; do not enter confidential client information or credentials. Hosted Gemini availability is subject to provider quotas and service availability.
+
+### Test the reasoning cascade
+
+1. Open **00 Arcade**. Keep the default title and keyword (`SEO Tips`), set the threshold to `0.80`, and select **Start Reasoning**. The deterministic heuristic should score 0.96 and exit without an LLM call.
+2. Set the threshold to `0.98` and run again. With the default title, the deterministic score is below the threshold, so the Bayesian engine is evaluated. A context without historical observations has a Beta(1,1) prior and uncertainty-penalized confidence of zero; the cascade then proceeds to Gemini. Use a fresh context key to avoid existing history.
+3. Open **Black Box · Ledger**, select **Load Audit Report**, and expand **Audit report / raw evidence**. Inspect `execution_trace` for the Bayesian posterior, individual model attempts, token counts, and verification status.
+4. Explore the remaining six rooms using their synthetic examples. In Operating Room, inspect a dry-run plan, explicitly authorize a synthetic repair, and test rollback. Do not record invented business outcomes as real observations.
+
+For a standalone Bayesian early-exit example, run `python orchestrator.py` locally and inspect its historical-count demonstration. This does not require inventing outcomes in the public demo.
+
+### Recorded hosted execution — December 4, 2026
+
+At threshold 0.98, a fresh-history evaluation executed all three reasoning stages. Two Gemini models returned HTTP 503; the third, `gemini-3.5-flash-lite`, returned a recommendation. The successful response reported 72 input and 66 output tokens, with 8,645 ms total decision latency. The recommendation remained UNVERIFIED and its observed outcome PENDING. This is a recorded example, not a guaranteed latency or availability benchmark.
+
+Known reporting limitation: the aggregate Ledger counters currently report one LLM event and zero provider errors for this run, whereas the detailed attempt array records three model attempts and two provider errors. Use the detailed trace for per-model accounting. The Bayesian interval is a normal approximation, not an exact credible interval.
+
 ## Quick start
 
 Development environment: Windows, Python 3.14.6, and a modern web browser. Other environments have not been comprehensively validated.
@@ -23,7 +45,7 @@ Open **http://127.0.0.1:8080** in your browser.
 
 Start with the built-in synthetic examples. No API credentials are required for the offline demonstrations. Live integrations require separate configuration and appropriate credentials. Never commit credentials or private client data.
 
-The requirements file pins the direct dependencies observed in the development environment; a clean-install verification and a full transitive dependency lock remain pending.
+The requirements file pins the direct dependencies observed in the development environment; a clean installation in an isolated Windows Python environment and a fresh GitHub clone were successfully tested. A full transitive dependency lock remains pending.
 
 ## Architecture
 
@@ -94,6 +116,8 @@ python frankenindex.py
 python frankenfix.py
 ```
 
+A fresh GitHub clone passed 9/9 integration checks over real local HTTP using synthetic data, covering the seven rooms, security gates, and no external network access during the offline suite.
+
 Development included adversarial counterexamples, regression tests, and repairs rather than relying solely on passing initial demonstrations.
 
 ## Current scope and limitations
@@ -103,7 +127,7 @@ FrankenJoy v0.1 is a functional integrated prototype, not a production-certified
 - Live Gemini fallback has been exercised during development; provider availability and latency vary.
 - Live Search Console, GA4, URL Inspection, and PageSpeed integrations require further end-to-end validation.
 - Structural verification does not establish ranking improvements, conversion gains, or other commercial outcomes.
-- The local server is intended for demonstration, not public deployment. Production authentication, concurrency, and operational hardening remain outside this release.
+- The standalone local server is intended for loopback use. A separate Passenger-hosted demo is available for judging; it is not a production-certified multi-tenant service. Production authentication, isolation, and operational hardening remain outside this release.
 - Hash chaining helps detect ledger changes but does not replace an independently anchored audit system.
 - Pseudonymization cannot eliminate re-identification risk, especially when exact metrics are retained.
 - Audiovisual arcade effects are optional; their current playback has not been confirmed.
